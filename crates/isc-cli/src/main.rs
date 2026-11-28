@@ -22,6 +22,8 @@ commands:
   field  -o <out.csg>      the lowered tree as a field file (OpenSCAD opens it too)
   wgsl  [-o <out.wgsl>]    the model's generated GPU kernel
   gpu-check                the GPU kernel against the CPU reference  [--points <n>]
+  tape                     the model's tape: instructions, shapes, build time, and its values
+                           against the tree's  [--points <n>]
   eval   <x> <y> <z>       the field at one point
 
 options:
@@ -169,6 +171,49 @@ fn run() -> Result<(), String> {
             if c.sign_errors > 0 {
                 return Err("the kernel disagrees with the reference in sign".into());
             }
+        }
+        "tape" => {
+            let t0 = std::time::Instant::now();
+            let tape = isc_tape::Tape::new(s);
+            let build = t0.elapsed().as_secs_f64();
+            let mut ops = [0usize; 6];
+            for op in &tape.ops {
+                ops[match op {
+                    isc_tape::Op::Const(_) => 0,
+                    isc_tape::Op::Shape(_) => 1,
+                    isc_tape::Op::Min(..) => 2,
+                    isc_tape::Op::Max(..) => 3,
+                    isc_tape::Op::Neg(_) => 4,
+                    isc_tape::Op::Extrude(..) => 5,
+                }] += 1;
+            }
+            println!(
+                "{} instructions ({} shapes, {} min, {} max, {} neg, {} extrude, {} constants), built in {:.2} ms",
+                tape.ops.len(),
+                ops[1],
+                ops[2],
+                ops[3],
+                ops[4],
+                ops[5],
+                ops[0],
+                build * 1e3
+            );
+            let n: usize = a.flag("points")?.unwrap_or(20_000);
+            let pts = isc_gpu::sample_points(s, n);
+            let t = std::time::Instant::now();
+            let tree: Vec<f64> = pts.iter().map(|&p| s.sd(p)).collect();
+            let t_tree = t.elapsed().as_secs_f64();
+            let mut regs = Vec::with_capacity(tape.ops.len());
+            let t = std::time::Instant::now();
+            let flat: Vec<f64> = pts.iter().map(|&p| tape.eval_with(p, &mut regs)).collect();
+            let t_tape = t.elapsed().as_secs_f64();
+            let worst = tree.iter().zip(&flat).filter(|(a, b)| a.is_finite() || b.is_finite()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            let signs = tree.iter().zip(&flat).filter(|(a, b)| (**a < 0.0) != (**b < 0.0)).count();
+            println!(
+                "{n} points: tape {:.2} us a point, tree {:.2} us (one thread; the whole tape against the tree's box-tree skips); largest difference {worst:.3e} mm, {signs} signs differ",
+                t_tape / n as f64 * 1e6,
+                t_tree / n as f64 * 1e6
+            );
         }
         "bench" => {
             let n: usize = a.flag("points")?.unwrap_or(200_000);

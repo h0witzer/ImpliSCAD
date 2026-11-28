@@ -602,6 +602,7 @@ dependencies = [
  "isc-gpu",
  "isc-mesh",
  "isc-render",
+ "isc-tape",
  "isc-view",
  "isc-wgsl",
 ]
@@ -638,6 +639,14 @@ dependencies = [
 
 [[package]]
 name = "isc-render"
+version = "0.1.0"
+dependencies = [
+ "isc-field",
+ "rayon",
+]
+
+[[package]]
+name = "isc-tape"
 version = "0.1.0"
 dependencies = [
  "isc-field",

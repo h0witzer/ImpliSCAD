@@ -5,6 +5,7 @@ members = [
     "crates/isc-field",
     "crates/isc-mesh",
     "crates/isc-render",
+    "crates/isc-tape",
     "crates/isc-wgsl",
     "crates/isc-gpu",
     "crates/isc-view",
@@ -22,6 +23,7 @@ isc-csg = { path = "crates/isc-csg" }
 isc-field = { path = "crates/isc-field" }
 isc-mesh = { path = "crates/isc-mesh" }
 isc-render = { path = "crates/isc-render" }
+isc-tape = { path = "crates/isc-tape" }
 isc-wgsl = { path = "crates/isc-wgsl" }
 isc-gpu = { path = "crates/isc-gpu" }
 isc-view = { path = "crates/isc-view" }

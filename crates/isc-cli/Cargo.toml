@@ -15,5 +15,6 @@ isc-field.workspace = true
 isc-gpu.workspace = true
 isc-mesh.workspace = true
 isc-render.workspace = true
+isc-tape.workspace = true
 isc-view.workspace = true
 isc-wgsl.workspace = true

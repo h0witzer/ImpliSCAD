@@ -223,6 +223,13 @@ precision on the full model, exact zeros by the zero rule (M0).
    neg over them. Parameters are data; 2D shapes and meshes are tables the instruction
    points into. A CPU interpreter in f64 and f32. Measure: values equal to `Solid::sd`
    on the test models and the fixtures; the time to build the plate's tape.
+   *Done 2026-11-27* (`crates/isc-tape`, `impliscad tape`). Equal to the tree to the bit
+   on 20,000 points of the bracket and of the plate, and within 1e-12 of the model's size
+   on every node kind (tests). The plate: 4,002 instructions (2,001 shapes: the plate,
+   1,000 holes and their 1,000 box terms), built in 0.27 ms. Read whole, the tape costs
+   40 us a point against the tree's 0.05 us, which skips far holes through its box tree:
+   the gap step 2 closes. The single-precision interpreter comes with step 3, as the GPU
+   interpreter's reference.
 2. **Specialize while subdividing.** The coarse-to-fine box split the cache already does,
    carrying a tape per box. Each split runs one forward pass over the parent's tape for all
    eight children (or 64, as Pribadi's 16) and one sparse backward pass per child, by the

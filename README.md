@@ -112,6 +112,7 @@ cargo run --release -p isc-cli -- render tests/fixtures/bracket.csg -o bracket.p
 |---|---|
 | `crates/isc-csg` | The reader for OpenSCAD's `.csg` tree, and its writer |
 | `crates/isc-field` | The field tree: exact primitives, transforms, booleans, box trees. This is the CPU reference. |
+| `crates/isc-tape` | The tree as a tape of whole shapes and min, max and negation (M2) |
 | `crates/isc-wgsl` | The tree as straight-line WGSL |
 | `crates/isc-gpu` | The kernel on the GPU, checked against the reference |
 | `crates/isc-mesh` | Mesh export by sparse dual contouring |
