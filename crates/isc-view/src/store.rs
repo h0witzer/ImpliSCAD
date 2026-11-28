@@ -11,6 +11,11 @@
 //!   `step` bakes at most a batch, a few milliseconds of GPU time, coarse levels before fine
 //!   and the bricks nearest the view's center first; `publish` hands the maps that changed
 //!   to the window, which writes them and draws.
+//! - **A level is shown whole.** Each cell size has two regions in the map buffer: one
+//!   holds the version on screen, the other the next version while its bricks bake. A
+//!   version reaches the window only once complete (`publish`), so the view sharpens a
+//!   level at a time, never as a patchwork of cell sizes; only the coarsest level's first
+//!   version is shown as it comes, so the screen is never empty.
 //! - **A slot is reused only once no drawn map points at it.** Slots evicted from bricks no
 //!   current level uses wait until the window has applied a publish made after they were
 //!   dropped (`applied`).
@@ -45,6 +50,8 @@ enum Res {
 type Key = (i32, [i64; 3]);
 
 struct Placed {
+    /// Which of its cell size's two map regions this version is written to.
+    side: u32,
     h: f64,
     lo: V3,
     nb: [i64; 3],
@@ -206,6 +213,16 @@ fn choose(b: isc_field::geom::Aabb, s: &Sight, seen: &[(V3, f64)], floor: i32, n
     out
 }
 
+/// The version of a cell size on screen.
+struct Shown {
+    lo: V3,
+    h: f64,
+    nb: [i64; 3],
+    g0: [i64; 3],
+    side: u32,
+    map: Vec<u32>,
+}
+
 /// A level as the caster reads it.
 #[derive(Clone, Copy, Debug)]
 pub struct LevelMeta {
@@ -260,6 +277,8 @@ pub struct Store {
     resident: HashMap<Key, Res>,
     owner: HashMap<u32, Key>,
     placed: BTreeMap<i32, Placed>,
+    /// The versions on screen, by cell exponent.
+    shown: BTreeMap<i32, Shown>,
     gen: u64,
     /// The newest publish the window has applied (set by the window).
     pub applied: Arc<AtomicU64>,
@@ -277,10 +296,11 @@ fn reskip(map: &mut [u32], nb: [i64; 3]) {
     skips(map, nb);
 }
 
-/// The map buffer's region for a level of cell exponent e: the levels of one view are at
-/// most MAX_LEVELS consecutive exponents, so no two share one.
-fn region(e: i32) -> u32 {
-    (e.rem_euclid(MAX_LEVELS as i32) as usize * REGION) as u32
+/// The map buffer's region for a version of a level of cell exponent e on `side` (0 or
+/// 1): the levels of one view are at most MAX_LEVELS consecutive exponents, so no two
+/// share one.
+fn region(e: i32, side: u32) -> u32 {
+    ((e.rem_euclid(MAX_LEVELS as i32) as usize * 2 + side as usize) * REGION) as u32
 }
 
 impl Store {
@@ -301,7 +321,7 @@ impl Store {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let map = device.create_buffer(&wgpu::BufferDescriptor { label: Some("brick map"), size: (MAX_LEVELS * REGION * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let map = device.create_buffer(&wgpu::BufferDescriptor { label: Some("brick map"), size: (2 * MAX_LEVELS * REGION * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let b = cache.bounds();
         let origin = if b.is_empty() { V3::ZERO } else { b.min };
         Ok(Store {
@@ -320,6 +340,7 @@ impl Store {
             resident: HashMap::new(),
             owner: HashMap::new(),
             placed: BTreeMap::new(),
+            shown: BTreeMap::new(),
             gen: 0,
             applied: Arc::new(AtomicU64::new(0)),
             resolve,
@@ -367,15 +388,18 @@ impl Store {
     /// finer level's box) is found baked or queued, nearest `at` first; the rest are ABSENT.
     fn place(&mut self, want: Vec<Choice>, sight: Option<Sight>, at: V3) {
         self.placed.retain(|e, _| want.iter().any(|w| w.e == *e));
+        self.shown.retain(|e, _| want.iter().any(|w| w.e == *e));
         let fresh: Vec<Choice> = want.iter().copied().filter(|c| self.placed.get(&c.e).is_none_or(|p| p.lo != c.lo || p.nb != c.nb)).collect();
         let descents: Vec<(Choice, Descent)> = fresh.into_par_iter().map(|c| (c, self.cache.descend(c.e, c.lo, c.nb))).collect();
         for (c, d) in descents {
-            let p = Placed { h: 2f64.powi(c.e), lo: c.lo, nb: c.nb, g0: d.g0, base: d.map.clone(), read: d.read, map: d.map, todo: Vec::new(), tapes: d.tapes, dirty: true };
+            let p = Placed { side: 0, h: 2f64.powi(c.e), lo: c.lo, nb: c.nb, g0: d.g0, base: d.map.clone(), read: d.read, map: d.map, todo: Vec::new(), tapes: d.tapes, dirty: true };
             self.placed.insert(c.e, p);
         }
         let coarsest = want.last().map(|l| l.e);
         for c in &want {
             let p = self.placed.get_mut(&c.e).expect("placed above");
+            // The next version goes beside the one on screen.
+            p.side = self.shown.get(&c.e).map_or(0, |v| 1 - v.side);
             p.map.clone_from(&p.base);
             p.todo.clear();
             let side = B as f64 * p.h;
@@ -467,8 +491,9 @@ impl Store {
         self.bake = bake;
         self.resolve = resolve;
         // Every level placed again: their tapes, and the boxes decided whole, are the new
-        // model's.
+        // model's; what is on screen shows the old model, and goes as the new versions come.
         self.placed.clear();
+        self.shown.clear();
         Ok(dropped)
     }
 
@@ -514,12 +539,14 @@ impl Store {
     /// Drops up to `n` kept bricks no level placed now uses; their slots come free once the
     /// window has applied the next publish.
     fn evict(&mut self, n: usize) {
-        let placed = &self.placed;
+        let (placed, shown) = (&self.placed, &self.shown);
+        let holds = |g0: [i64; 3], nb: [i64; 3], map: &[u32], key: &Key, s: u32| {
+            let bk = [key.1[0] - g0[0], key.1[1] - g0[1], key.1[2] - g0[2]];
+            (0..3).all(|i| bk[i] >= 0 && bk[i] < nb[i]) && map[(bk[0] + nb[0] * (bk[1] + nb[1] * bk[2])) as usize] == s
+        };
+        // Bricks the versions being baked use, and those on screen (maybe older placements).
         let used = |key: &Key, s: u32| {
-            placed.get(&key.0).is_some_and(|p| {
-                let bk = [key.1[0] - p.g0[0], key.1[1] - p.g0[1], key.1[2] - p.g0[2]];
-                (0..3).all(|i| bk[i] >= 0 && bk[i] < p.nb[i]) && p.map[p.at(bk)] == s
-            })
+            placed.get(&key.0).is_some_and(|p| holds(p.g0, p.nb, &p.map, key, s)) || shown.get(&key.0).is_some_and(|v| holds(v.g0, v.nb, &v.map, key, s))
         };
         let gone: Vec<(u32, Key)> = self.owner.iter().filter(|(s, k)| !used(k, **s)).take(n).map(|(s, k)| (*s, *k)).collect();
         for (s, k) in gone {
@@ -647,19 +674,25 @@ impl Store {
         Ok(take)
     }
 
-    /// The levels as they stand (finest first), with the maps changed since the last.
+    /// The levels on screen (finest first), with the maps of versions completed since the
+    /// last: a version is shown once all its bricks are baked, except the coarsest level's
+    /// first, shown as it comes.
     pub fn publish(&mut self) -> Publish {
         self.gen += 1;
         let mut maps = Vec::new();
-        let mut levels = Vec::new();
+        let coarsest = self.placed.keys().next_back().copied();
         for (&e, p) in self.placed.iter_mut() {
-            let offset = region(e);
-            if p.dirty {
-                maps.push((offset, p.map.clone()));
+            if !p.dirty {
+                continue;
+            }
+            let first = Some(e) == coarsest && self.shown.get(&e).is_none_or(|v| v.side == p.side);
+            if p.todo.is_empty() || first {
+                maps.push((region(e, p.side), p.map.clone()));
+                self.shown.insert(e, Shown { lo: p.lo, h: p.h, nb: p.nb, g0: p.g0, side: p.side, map: p.map.clone() });
                 p.dirty = false;
             }
-            levels.push(LevelMeta { lo: p.lo, h: p.h, nb: [p.nb[0] as u32, p.nb[1] as u32, p.nb[2] as u32], offset });
         }
+        let levels = self.shown.iter().map(|(&e, v)| LevelMeta { lo: v.lo, h: v.h, nb: [v.nb[0] as u32, v.nb[1] as u32, v.nb[2] as u32], offset: region(e, v.side) }).collect();
         Publish { gen: self.gen, levels, maps }
     }
 
@@ -780,5 +813,44 @@ mod tests {
             }
         }
         assert!(compared > 50, "only {compared} bricks compared");
+    }
+
+    /// A level reaches the screen whole: mid-bake only the coarsest level's first version
+    /// is shown, and a view moved keeps showing the complete versions until the new ones
+    /// are done. Skips without a GPU.
+    #[test]
+    fn levels_are_shown_whole() {
+        let solid = isc_field::read(include_str!("../../../tests/fixtures/holes-1000.csg"), &Default::default()).unwrap().solid;
+        let Ok((device, queue, adapter)) = crate::gpu::headless() else {
+            eprintln!("skipped: no GPU");
+            return;
+        };
+        let mut st = Store::new(solid, device, queue, adapter, 256 << 20).unwrap();
+        let mut cam = crate::gpu::Camera::fit(st.cache.bounds());
+        cam.dist /= 6.0;
+        st.plan_view(&cam, 600, 400, Lod::Eye);
+        let levels = st.placed.len();
+        assert!(levels > 2);
+        st.step(STEP_BRICKS).unwrap();
+        let p = st.publish();
+        assert!(p.levels.len() <= 1, "{} levels shown mid-bake", p.levels.len());
+        st.settle(|_| {}).unwrap();
+        assert_eq!(st.publish().levels.len(), levels);
+        // Moved: what was shown stays until each new version is complete.
+        let before: Vec<V3> = st.shown.values().map(|v| v.lo).collect();
+        cam.az += 25.0;
+        st.plan_view(&cam, 600, 400, Lod::Eye);
+        if !st.done() {
+            st.step(STEP_BRICKS).unwrap();
+            let p = st.publish();
+            assert!(p.levels.len() >= levels - 1, "{} levels shown after a move, {levels} before", p.levels.len());
+            for (e, v) in &st.shown {
+                let q = &st.placed[e];
+                assert!(q.todo.is_empty() || v.side != q.side, "level {e} shown while incomplete");
+            }
+        }
+        st.settle(|_| {}).unwrap();
+        let after: Vec<V3> = st.shown.values().map(|v| v.lo).collect();
+        assert_eq!(before.len(), after.len());
     }
 }
