@@ -172,6 +172,13 @@ impl Aabb {
         ]
     }
 
+    /// Whether p is in the closed box, by exact comparisons. (`sd(p) <= 0` says the same
+    /// in exact arithmetic, but its rounding can read a point on the box's face a hair
+    /// outside.)
+    pub fn holds(self, p: V3) -> bool {
+        self.min.x <= p.x && p.x <= self.max.x && self.min.y <= p.y && p.y <= self.max.y && self.min.z <= p.z && p.z <= self.max.z
+    }
+
     /// The box's exact signed distance: negative inside, 1-Lipschitz.
     pub fn sd(self, p: V3) -> f64 {
         let c = self.center();

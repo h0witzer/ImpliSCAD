@@ -50,6 +50,8 @@ pub struct Shape {
     pub map: Affine,
     pub div: f64,
     pub kind: Kind,
+    /// A union's box term: the box of one operand, which holds it.
+    pub bounding: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -133,7 +135,7 @@ impl Tape {
     }
 
     fn shape(&mut self, map: Affine, div: f64, kind: Kind) -> u32 {
-        self.shapes.push(Shape { map, div, kind });
+        self.shapes.push(Shape { map, div, kind, bounding: false });
         let k = (self.shapes.len() - 1) as u32;
         self.push(Op::Shape(k))
     }
@@ -201,6 +203,7 @@ impl Tape {
         let c = b.center();
         let to_box = Affine { m: Affine::IDENTITY.m, t: -c };
         let bx = self.shape(map.then(&to_box), div, Kind::Cuboid { half: (b.max - b.min) * 0.5 });
+        self.shapes.last_mut().expect("just pushed").bounding = true;
         Some(self.push(Op::Max(v, bx)))
     }
 
@@ -246,6 +249,7 @@ impl Tape {
                     let to_box = Affine2 { m: IDENTITY2.m, t: V2::new(-c.x, -c.y) };
                     let half = V2::new((b.max.x - b.min.x) * 0.5, (b.max.y - b.min.y) * 0.5);
                     let bx = self.shape(map, div, Kind::Plane { lift, map2: then2(&map2, &to_box), div2, shape: Arc::new(Shape2::Rect { half }) });
+                    self.shapes.last_mut().expect("just pushed").bounding = true;
                     vs.push(self.push(Op::Max(v, bx)));
                 }
                 self.fold(&vs, true)

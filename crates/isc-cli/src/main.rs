@@ -15,8 +15,9 @@ commands:
          [--shot <out.png>] one frame offscreen instead  [--size <w>x<h>] [--az <deg>] [--el <deg>] [--zoom <k>]
          [--check]          with --shot: every ray against the exact field
          [--bench <n>]      with --shot: the GPU's time a frame over n frames (ISC_CASTER_FLAGS switches stages off)
-         [--kernel]         read the cache's bricks point by point through the generated GPU kernel
-                            (the path before M2, to compare against) instead of from tapes
+         [--cpu]            read the cache's bricks from their tapes on the CPU, not the GPU
+         [--kernel]         read them point by point through the generated GPU kernel instead
+                            (the path before M2, to compare against)
   info                     the tree: nodes, exactness, bounds, notes
   mesh   -o <out.stl>      a closed mesh read off the field  [--cell <mm>]
   render -o <out.png>      a picture ray-cast from the field  [--size <w>x<h>] [--az <deg>] [--el <deg>]
@@ -34,7 +35,7 @@ A .scad file is run through OpenSCAD (`openscad`, or the OPENSCAD environment va
 to its .csg tree first; ImpliSCAD v0 reads OpenSCAD's evaluated tree, not the language.";
 
 /// Flags that take no value.
-const SWITCHES: &[&str] = &["check", "kernel"];
+const SWITCHES: &[&str] = &["check", "kernel", "cpu"];
 
 struct Args {
     cmd: String,
@@ -240,7 +241,13 @@ fn run() -> Result<(), String> {
 }
 
 fn view(a: &Args) -> Result<(), String> {
-    let kernel = a.flags.iter().any(|f| f.0 == "kernel");
+    let read = if a.flags.iter().any(|f| f.0 == "kernel") {
+        isc_view::source::Read::Kernel
+    } else if a.flags.iter().any(|f| f.0 == "cpu") {
+        isc_view::source::Read::Cpu
+    } else {
+        isc_view::source::Read::Gpu
+    };
     let Some(shot) = a.flag::<String>("shot")? else {
         let opts = Options { fn_polygon_max: a.flag("fn-polygon-max")?.unwrap_or(Options::default().fn_polygon_max) };
         let input = a.input.clone();
@@ -249,7 +256,7 @@ fn view(a: &Args) -> Result<(), String> {
             let m = isc_field::read(&text, &opts).map_err(|e| format!("{}: {e}", input.display()))?;
             Ok((m.solid, m.notes))
         });
-        return isc_view::window::run(a.input.clone(), loader, kernel);
+        return isc_view::window::run(a.input.clone(), loader, read);
     };
     let m = load(a)?;
     for n in &m.notes {
@@ -268,7 +275,7 @@ fn view(a: &Args) -> Result<(), String> {
     cam.dist /= a.flag::<f64>("zoom")?.unwrap_or(1.0);
     let check = a.flags.iter().any(|f| f.0 == "check");
     let solid = m.solid.clone();
-    let isc_view::Shot { cache, renderer: r, cam, rgb, line } = isc_view::shot(m.solid, Some(cam), (w, h), kernel)?;
+    let isc_view::Shot { cache, renderer: r, cam, rgb, line } = isc_view::shot(m.solid, Some(cam), (w, h), read)?;
     println!("{line}");
     let img = isc_render::Image { width: w, height: h, rgb, steps: 0 };
     std::fs::write(&shot, img.png()).map_err(|e| format!("{shot}: {e}"))?;

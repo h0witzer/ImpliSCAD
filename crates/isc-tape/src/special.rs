@@ -27,7 +27,9 @@
 use isc_field::geom::V3;
 use isc_field::solid::extrude;
 
-use crate::{Op, Tape};
+use isc_field::solid::Shape2;
+
+use crate::{Kind, Lift, Op, Tape};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fate {
@@ -224,6 +226,57 @@ impl Tape {
         Special::Ops(out)
     }
 
+    /// Whether a point where `ops` read exactly zero (its values left in `regs` by
+    /// `eval_ops`) is in the solid, when exactly one shape reads zero there and that shape is
+    /// a primitive of nonzero size under an invertible map; None otherwise, for the full zero
+    /// rule (`Solid::inside`).
+    ///
+    /// Why: every other shape reads nonzero there, so near p each min, max, negation and
+    /// extrude above the zero shape either passes its value through (possibly negated) or
+    /// takes a constant; the root reads zero, so none takes a constant, and near p the root
+    /// is plus or minus the one shape's value. Such a shape has interior right beside its
+    /// surface, so some direction from p leads into material: the zero rule puts p inside,
+    /// as its own notes say ("the surface itself belongs to the solid"). Edges, faces placed
+    /// together, flush cuts (two shapes at zero), polygons, meshes and revolves (whose
+    /// interior may lie off the axis's side) go to the full rule.
+    ///
+    /// A union's box terms are not counted. A term is `max(operand, box)` and the box holds
+    /// the operand. Where the operand reads zero too, every direction into the operand's
+    /// material enters the box's and every direction out of the box leaves the operand, so
+    /// the term's directions into and out of material (zero.rs) are the operand's own; where
+    /// the operand reads above zero, the term is the operand near p (and it cannot read below
+    /// zero on its box's surface). Either way the box changes nothing at p.
+    pub fn lone_zero(&self, ops: &[Op], regs: &[f64]) -> Option<bool> {
+        let mut zero = None;
+        for (i, op) in ops.iter().enumerate() {
+            if let Op::Shape(k) = *op {
+                if regs[i] == 0.0 && !self.shapes[k as usize].bounding {
+                    if zero.is_some() {
+                        return None;
+                    }
+                    zero = Some(k);
+                }
+            }
+        }
+        let s = &self.shapes[zero? as usize];
+        let solid = match &s.kind {
+            Kind::Sphere { r } => *r > 0.0,
+            Kind::Cuboid { half } => half.x > 0.0 && half.y > 0.0 && half.z > 0.0,
+            Kind::Frustum { h, r1, r2 } => *h > 0.0 && r1.max(*r2) > 0.0,
+            Kind::Slab { h } => *h > 0.0,
+            Kind::Plane { lift: Lift::Xy, map2, shape, .. } => {
+                map2.det() != 0.0
+                    && match &**shape {
+                        Shape2::Circle { r } => *r > 0.0,
+                        Shape2::Rect { half } => half.x > 0.0 && half.y > 0.0,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        };
+        (solid && s.map.det() != 0.0 && s.div > 0.0).then_some(true)
+    }
+
     /// The value at p of `ops` (this tape's, or one specialized from it).
     pub fn eval_ops(&self, ops: &[Op], p: V3, regs: &mut Vec<f64>) -> f64 {
         regs.clear();
@@ -335,6 +388,43 @@ mod tests {
             }",
         );
         assert!(regions > 64 && settled > 0, "{regions} regions, {settled} settled");
+    }
+
+    /// Where the shortcut answers, it answers as the full zero rule does: on grids whose
+    /// nodes lie on the models' faces (exact zeros), read from the whole tape.
+    #[test]
+    fn lone_zero_is_the_zero_rule() {
+        let mut answered = 0;
+        for f in ["bracket.csg", "holes-1000.csg"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(f);
+            let s = isc_field::read(&std::fs::read_to_string(&path).unwrap(), &isc_field::Options::default()).unwrap().solid;
+            let t = Tape::new(&s);
+            let b = s.bounds();
+            let h = 0.5;
+            {
+                let n = |x: f64| ((x / h).ceil() as i64) + 3;
+                let (nx, ny, nz) = (n(b.size().x), n(b.size().y), n(b.size().z));
+                let found: Vec<usize> = (0..nx * ny)
+                    .into_par_iter()
+                    .map_init(Vec::new, |regs, ij| {
+                        let mut got = 0;
+                        for k in 0..nz {
+                            let p = b.min + V3::new(h * (ij % nx) as f64, h * (ij / nx) as f64, h * k as f64) - V3::new(h, h, h);
+                            if t.eval_ops(&t.ops, p, regs) != 0.0 {
+                                continue;
+                            }
+                            if let Some(inside) = t.lone_zero(&t.ops, regs) {
+                                assert_eq!(inside, s.inside(p), "{f} at {p:?}");
+                                got += 1;
+                            }
+                        }
+                        got
+                    })
+                    .collect();
+                answered += found.iter().sum::<usize>();
+            }
+        }
+        assert!(answered > 1000, "only {answered} face nodes answered");
     }
 
     #[test]

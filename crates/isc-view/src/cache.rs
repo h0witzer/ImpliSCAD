@@ -87,7 +87,8 @@ impl Level {
 enum Brick {
     Air,
     Solid,
-    Words(Box<[u32]>),
+    /// Shared, so keeping a brick costs no copy.
+    Words(Arc<[u32]>),
 }
 
 impl Brick {
@@ -98,11 +99,11 @@ impl Brick {
         } else if q.iter().all(|&x| x == -32767) {
             Brick::Solid
         } else {
-            let mut w = vec![0u32; WORDS].into_boxed_slice();
+            let mut w = vec![0u32; WORDS];
             for (n, &x) in q.iter().enumerate() {
                 w[n / 2] |= (x as u16 as u32) << (16 * (n % 2));
             }
-            Brick::Words(w)
+            Brick::Words(w.into())
         }
     }
 }
@@ -227,6 +228,9 @@ pub struct Baked {
     /// one (M2; 0 without a tape).
     pub brick_ops: usize,
     pub brick_ops_max: usize,
+    /// Bricks read on the GPU, and nodes it left to the CPU (M2 step 3).
+    pub bricks_gpu: usize,
+    pub rechecked: usize,
     pub seconds: f64,
 }
 
@@ -363,19 +367,77 @@ impl<S: FieldSource> Cache<S> {
                 report.brick_ops += n;
                 report.brick_ops_max = report.brick_ops_max.max(n);
             }
-            fresh = todo
-                .par_iter()
-                .map_init(Vec::new, |regs, b| {
-                    let ops = &tapes[b];
-                    let p0 = first(*b);
-                    let q: Vec<i16> = (0..NODES)
-                        .map(|n| {
-                            let p = node_at(p0, h, n);
-                            quantize(t.eval_ops(ops, p, regs), clamp, || self.src.inside(p))
+            let on_cpu = |b: &[i64; 3], regs: &mut Vec<f64>| {
+                let ops = &tapes[b];
+                let p0 = first(*b);
+                let q: Vec<i16> = (0..NODES)
+                    .map(|n| {
+                        let p = node_at(p0, h, n);
+                        {
+                            let v = t.eval_ops(ops, p, regs);
+                            quantize(v, clamp, || t.lone_zero(ops, regs).unwrap_or_else(|| self.src.inside(p)))
+                        }
+                    })
+                    .collect();
+                Brick::of(&q)
+            };
+            // On the GPU where there is one and the brick's tape fits it.
+            let gpu: Vec<usize> = match self.src.gpu_bake() {
+                Some(_) => (0..todo.len()).filter(|&i| tapes[&todo[i]].len() <= crate::bake::MAX_OPS).collect(),
+                None => Vec::new(),
+            };
+            let mut got: Vec<Option<Brick>> = vec![None; todo.len()];
+            if let (Some((g, resolve)), false) = (self.src.gpu_bake(), gpu.is_empty()) {
+                let origins: Vec<V3> = gpu.iter().map(|&i| first(todo[i])).collect();
+                let ts: Vec<&[Op]> = gpu.iter().map(|&i| tapes[&todo[i]].as_slice()).collect();
+                if let Ok(baked) = g.bake(&origins, &ts, h, clamp, resolve) {
+                    report.bricks_gpu = gpu.len();
+                    let done: Vec<(Brick, usize)> = gpu
+                        .par_iter()
+                        .enumerate()
+                        .map_init(Vec::new, |regs, (j, &i)| {
+                            let flags = baked.flags[j];
+                            if flags & crate::bake::NOT_AIR == 0 {
+                                return (Brick::Air, 0);
+                            }
+                            if flags & crate::bake::NOT_SOLID == 0 {
+                                return (Brick::Solid, 0);
+                            }
+                            let w = &baked.words[j * WORDS..(j + 1) * WORDS];
+                            if flags & crate::bake::RECHECKS == 0 {
+                                return (Brick::Words(w.into()), 0);
+                            }
+                            // Nodes within single precision of zero: read again here.
+                            let (ops, p0) = (&tapes[&todo[i]], first(todo[i]));
+                            let mut again = 0;
+                            let q: Vec<i16> = (0..NODES)
+                                .map(|n| {
+                                    let x = (w[n / 2] >> (16 * (n % 2))) as u16;
+                                    if x == crate::bake::RECHECK {
+                                        again += 1;
+                                        let p = node_at(p0, h, n);
+                                        {
+                            let v = t.eval_ops(ops, p, regs);
+                            quantize(v, clamp, || t.lone_zero(ops, regs).unwrap_or_else(|| self.src.inside(p)))
+                        }
+                                    } else {
+                                        x as i16
+                                    }
+                                })
+                                .collect();
+                            (Brick::of(&q), again)
                         })
                         .collect();
-                    Brick::of(&q)
-                })
+                    for (&i, (b, again)) in gpu.iter().zip(done) {
+                        report.rechecked += again;
+                        got[i] = Some(b);
+                    }
+                }
+            }
+            fresh = todo
+                .par_iter()
+                .zip(got)
+                .map_init(Vec::new, |regs, (b, g)| g.unwrap_or_else(|| on_cpu(b, regs)))
                 .collect();
         }
         for batch in todo.chunks(READ_BRICKS).filter(|_| tape.is_none()) {
@@ -395,17 +457,7 @@ impl<S: FieldSource> Cache<S> {
                 let vs = &vals[i * NODES..(i + 1) * NODES];
                 let ps = &pts[i * NODES..(i + 1) * NODES];
                 let q: Vec<i16> = vs.iter().zip(ps).map(|(&v, &p)| quantize(v, clamp, || self.src.inside(p))).collect();
-                if q.iter().all(|&x| x == 32767) {
-                    Brick::Air
-                } else if q.iter().all(|&x| x == -32767) {
-                    Brick::Solid
-                } else {
-                    let mut w = vec![0u32; WORDS].into_boxed_slice();
-                    for (n, &x) in q.iter().enumerate() {
-                        w[n / 2] |= (x as u16 as u32) << (16 * (n % 2));
-                    }
-                    Brick::Words(w)
-                }
+                Brick::of(&q)
             }));
         }
         {
@@ -461,7 +513,7 @@ mod tests {
 
     fn cache(src: &str) -> Cache<Model> {
         let s = isc_field::read(src, &Default::default()).unwrap().solid;
-        Cache::new(Model::new(s, false))
+        Cache::new(Model::new(s, crate::source::Read::Cpu))
     }
 
     /// Every stored node has the field's sign (the zero rule's at exact zeros), and every
@@ -507,6 +559,63 @@ mod tests {
             // The crack at x = 10 is stored as material: nodes on it read below zero.
             let (lv2, _) = c.level(e, lo, nb);
             assert_eq!(lv.atlas, lv2.atlas, "a second bake from kept bricks differs");
+        }
+    }
+
+    /// The GPU's bricks are the CPU's: the same sign at every node (near-zero nodes are read
+    /// again in double precision, exact zeros by the zero rule), values within single
+    /// precision, on a model using every kind of shape the interpreter reads. Skips without
+    /// a GPU.
+    #[test]
+    fn gpu_bricks_are_the_cpu_bricks() {
+        let src = "difference() {
+            cube(size = [10, 8, 6], center = false);
+            multmatrix([[0.6, -0.8, 0, 5], [0.8, 0.6, 0, 4], [0, 0, 1, -1], [0, 0, 0, 1]]) {
+                cylinder($fn = 6, h = 8, r1 = 2, r2 = 2, center = false);
+                cylinder(h = 8, r1 = 2, r2 = 1, center = false);
+                sphere(r = 1);
+                cube(size = 1);
+                cube(size = [1, 2, 3]);
+            }
+            multmatrix([[2, 0, 0, 1], [0, 1, 0, 0], [0, 0, 0.5, 0], [0, 0, 0, 1]]) sphere(r = 1);
+            rotate_extrude() { polygon(points = [[0, 0], [3, 0], [0, 4]]); }
+            linear_extrude(height = 2) { difference() { circle(r = 3); square(size = [1, 1]); } }
+            polyhedron(points = [[6, 0, 0], [8, 0, 0], [6, 2, 0], [6, 0, 2]], faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]);
+        }";
+        let s = isc_field::read(src, &Default::default()).unwrap().solid;
+        let gpu = Cache::new(Model::new(s.clone(), crate::source::Read::Gpu));
+        if gpu.src.gpu_bake().is_none() {
+            eprintln!("skipped: no GPU");
+            return;
+        }
+        let cpu = Cache::new(Model::new(s, crate::source::Read::Cpu));
+        let b = cpu.bounds();
+        let scale = b.size().len().max(b.min.abs().max(b.max.abs()).len());
+        for e in [-3, -2] {
+            let (lo, nb, _) = place(b, 2f64.powi(e), b.center(), LEVEL_BRICKS);
+            let ((g, rep), (c, _)) = (gpu.level(e, lo, nb), cpu.level(e, lo, nb));
+            assert!(rep.bricks_gpu > 0);
+            let clamp = clamp_of(g.h);
+            let tol = 3.0 * clamp / 32767.0 + 1e-6 * scale;
+            let whole = |lv: &Level, bk: [i64; 3]| match lv.map[(bk[0] + nb[0] * (bk[1] + nb[1] * bk[2])) as usize] {
+                SOLID => -clamp,
+                _ => clamp,
+            };
+            let mut compared = 0;
+            for z in 0..nb[2] {
+                for y in 0..nb[1] {
+                    for x in 0..nb[0] {
+                        let bk = [x, y, z];
+                        for n in 0..NODES {
+                            let (vg, vc) = (g.node(bk, n).unwrap_or_else(|| whole(&g, bk)), c.node(bk, n).unwrap_or_else(|| whole(&c, bk)));
+                            assert_eq!(vg < 0.0, vc < 0.0, "the sign at brick {bk:?} node {n} (e {e}): GPU {vg}, CPU {vc}");
+                            assert!((vg - vc).abs() <= tol, "brick {bk:?} node {n} (e {e}): GPU {vg}, CPU {vc}");
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+            assert!(compared > 0);
         }
     }
 

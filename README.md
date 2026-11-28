@@ -82,15 +82,15 @@ R reloads.
 
 | Model | Levels and cells | Bake | Frame (GPU) | Deepest a ray passes into material | Farthest a hit lies in air |
 |---|---|---|---|---|---|
-| bracket | 1 level, 0.125 mm | 0.48 s (21.8M nodes) | 9.2 ms | 0.25 cells | 0.29 cells |
-| bracket, zoomed 8x | 4 levels, 0.016 to 0.125 mm | 1.6 s | 17.3 ms | about half a cell | 0.06 cells |
-| flush-cut hole | 1 level, 0.031 mm | 0.36 s | 7.6 ms | none | 0.01 cells |
-| 1,000-hole plate, 1200 x 800 | 2 levels, 0.25 and 0.5 mm | 0.33 s | 7.5 ms | 0.51 cells | |
+| bracket | 1 level, 0.125 mm | 0.15 s (21.8M nodes) | 9.2 ms | 0.25 cells | 0.29 cells |
+| bracket, zoomed 8x | 4 levels, 0.016 to 0.125 mm | 0.62 s | 17.3 ms | about half a cell | 0.06 cells |
+| flush-cut hole | 1 level, 0.031 mm | 0.13 s | 7.6 ms | none | 0.01 cells |
+| 1,000-hole plate, 1200 x 800 | 2 levels, 0.25 and 0.5 mm | 0.08 s | 7.5 ms | 0.51 cells | |
 
-Bakes read each brick from a tape made for it (M2 in [docs/ROADMAP.md](docs/ROADMAP.md)),
-on the CPU for now; `--kernel` reads every node through the generated GPU kernel instead,
-the path before M2, which takes about twice as long on these four (0.88, 3.1, 0.71 and
-0.65 s). Frames are `view --shot --bench 30`: the GPU's time a frame, averaged over 30
+Bakes read each brick on the GPU from a tape made for it (M2 in
+[docs/ROADMAP.md](docs/ROADMAP.md)). `--cpu` reads the same tapes on the CPU (0.26, 0.96,
+0.19 and 0.24 s on these four); `--kernel` reads every node through the generated GPU
+kernel, the path before M2 (0.79, 2.9, 0.69 and 0.61 s). Frames are `view --shot --bench 30`: the GPU's time a frame, averaged over 30
 frames into one target. (Numbers first published here were single offscreen shots, which count the
 target's setup and the read back, and were 5 to 10 times too high.)
 

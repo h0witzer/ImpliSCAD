@@ -255,6 +255,27 @@ precision on the full model, exact zeros by the zero rule (M0).
    come from a free list. Only the near-zero nodes come back, as a short list, and their
    double-precision values go up again. Measure: the plate zoomed 6x and 20x against 5.4 s
    and 9.5 s; `view --check` still 0 rays through material and 0 stopping on nothing.
+   *3a done 2026-11-28* (`isc-view/src/bake.rs`, `bake.wgsl`): the interpreter, on a GPU
+   device of its own, sending packed bricks back to the CPU cache. Writing in place (3b)
+   needs the bricks kept on the GPU, which is step 4's store, so it comes with step 4.
+   Bakes at 1200 x 800, GPU against the same tapes on the CPU against the kernel before
+   M2, run interleaved: the plate 0.08 / 0.24 / 0.57 s, zoomed 6x 0.25 / 0.58 / 2.38 s,
+   zoomed 20x 0.46 / 0.98 / 4.55 s; the bracket 0.15 / 0.26 / 0.78 s, zoomed 8x 0.65 /
+   0.92 / 2.85 s. The GPU's own share is small (about 80 ms for the plate zoomed 6x, 51M
+   nodes, read back included); the rest is the CPU's store and the levels' assembly,
+   which 3b and step 4 remove. `view --check` gives the figures it gave before M2. A test
+   compares the GPU's bricks with the CPU's node by node: the same sign everywhere, values
+   within single precision.
+   Two findings on the way. Faces on grid layers (by design since M0) put whole layers of
+   nodes at exact zeros, 1.5M of the plate's and 2.9M of the bracket's zoomed nodes, each
+   read again on the CPU through the full zero rule: 0.25 s and 1.1 s. Where one shape
+   alone reads zero there, a primitive of nonzero size, the zero rule's answer is inside
+   (`Tape::lone_zero`, with its proof; union box terms are transparent there because a
+   box holds its operand); tested against the full rule on the fixtures. And that test
+   found a bug in the full rule from M0: `Union::touching` skipped box-tree nodes whose
+   box distance rounded to 3.6e-15 at a point on their face, so on the bracket's cross
+   hole, tangent to such a face, the rule found no operand and read surface as air. It now
+   tests boxes by exact comparisons (`Aabb::holds`), with a regression test.
 4. **Incremental, on a budget.** Bricks are kept on the GPU by level and grid position. A
    level that moves bakes only the bricks it gains (scrolling). A reloaded model is compared
    with the last by its instructions; the boxes of the changed ones, grown by the clamp,

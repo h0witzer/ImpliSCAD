@@ -47,7 +47,7 @@ enum Back {
 /// it comes, as icam-sim draws its part), a level is baked again only when its placement
 /// changed (orbiting changes none), coarse to fine, and the baker turns to a newer view
 /// between levels rather than finishing one that is out of date.
-fn baker(load: Loader, kernel: bool, asks: Receiver<Ask>, back: Sender<Back>, wake: EventLoopProxy<()>) {
+fn baker(load: Loader, read: crate::source::Read, asks: Receiver<Ask>, back: Sender<Back>, wake: EventLoopProxy<()>) {
     let send = |b: Back| {
         let _ = back.send(b);
         let _ = wake.send_event(());
@@ -78,7 +78,7 @@ fn baker(load: Loader, kernel: bool, asks: Receiver<Ask>, back: Sender<Back>, wa
                     for n in notes {
                         eprintln!("note: {n}");
                     }
-                    let c = Cache::new(Model::new(solid, kernel));
+                    let c = Cache::new(Model::new(solid, read));
                     send(Back::Model(c.bounds()));
                     cache = Some(c);
                     // A new model: nothing drawn stands.
@@ -373,12 +373,12 @@ impl ApplicationHandler<()> for App {
 }
 
 /// Opens the window on the model `load` reads from `file`; blocks until it is closed.
-pub fn run(file: std::path::PathBuf, load: Loader, kernel: bool) -> Result<(), String> {
+pub fn run(file: std::path::PathBuf, load: Loader, read: crate::source::Read) -> Result<(), String> {
     let el = EventLoop::<()>::with_user_event().build().map_err(|e| format!("no event loop: {e}"))?;
     let (ask_tx, ask_rx) = channel();
     let (back_tx, back_rx) = channel();
     let wake = el.create_proxy();
-    std::thread::spawn(move || baker(load, kernel, ask_rx, back_tx, wake));
+    std::thread::spawn(move || baker(load, read, ask_rx, back_tx, wake));
     let name = file.file_name().map_or_else(|| "model".into(), |n| n.to_string_lossy().into_owned());
     let stamp = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
     let mut app = App { name, gfx: None, cam: None, asks: ask_tx, back: back_rx, held: None, at: None, file, stamp, next_look: Instant::now(), status: "reading".into(), moved: None };

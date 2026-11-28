@@ -27,12 +27,29 @@ pub trait FieldSource: Sync {
     fn tape(&self) -> Option<&isc_tape::Tape> {
         None
     }
+    /// The GPU that reads bricks from their tapes, when the source has one, and below what
+    /// value its reads are read again in double precision (M2 step 3).
+    fn gpu_bake(&self) -> Option<(&crate::bake::GpuBake, f64)> {
+        None
+    }
+}
+
+/// How a model's bricks are read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Read {
+    /// From their tapes on the GPU (M2), on the CPU where there is none.
+    Gpu,
+    /// From their tapes on the CPU.
+    Cpu,
+    /// Point by point through the generated kernel (the path before M2, to compare).
+    Kernel,
 }
 
 /// An ImpliSCAD model: its field tree, and its generated kernel when there is a GPU.
 pub struct Model {
     pub solid: Solid,
     tape: Option<isc_tape::Tape>,
+    bake: Option<crate::bake::GpuBake>,
     kernel: Option<isc_gpu::Kernel>,
     /// Below this, a value the kernel reads is read again in double precision: the kernel
     /// is single precision in the model's coordinates, and its error against the reference
@@ -45,13 +62,17 @@ impl Model {
     /// The model, read through its tape (M2); with `kernel`, read point by point through its
     /// generated GPU kernel instead when a GPU is there (the path before M2, kept to compare
     /// against until M2 step 3 replaces it).
-    pub fn new(solid: Solid, kernel: bool) -> Model {
+    pub fn new(solid: Solid, read: Read) -> Model {
         let b = solid.bounds();
         let scale = if b.is_empty() { 1.0 } else { b.size().len().max(b.min.abs().max(b.max.abs()).len()) };
-        let kernel = if kernel { isc_gpu::Kernel::new(&solid).ok() } else { None };
-        let adapter = kernel.as_ref().map(|k| k.adapter.clone());
+        let kernel = if read == Read::Kernel { isc_gpu::Kernel::new(&solid).ok() } else { None };
         let tape = (kernel.is_none()).then(|| isc_tape::Tape::new(&solid));
-        Model { solid, tape, kernel, resolve: scale * 1e-6, adapter }
+        let bake = match (&tape, read) {
+            (Some(t), Read::Gpu) => crate::bake::GpuBake::new(t).ok(),
+            _ => None,
+        };
+        let adapter = kernel.as_ref().map(|k| k.adapter.clone()).or_else(|| bake.as_ref().map(|k| k.adapter.clone()));
+        Model { solid, tape, bake, kernel, resolve: scale * 1e-6, adapter }
     }
 }
 
@@ -70,6 +91,10 @@ impl FieldSource for Model {
 
     fn tape(&self) -> Option<&isc_tape::Tape> {
         self.tape.as_ref()
+    }
+
+    fn gpu_bake(&self) -> Option<(&crate::bake::GpuBake, f64)> {
+        self.bake.as_ref().map(|b| (b, self.resolve))
     }
 
     fn read(&self, pts: &[V3]) -> Vec<f64> {

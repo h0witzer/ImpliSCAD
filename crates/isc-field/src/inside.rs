@@ -217,6 +217,18 @@ mod tests {
         crate::read(src, &Options::default()).unwrap().solid
     }
 
+    /// A point on a hole's wall where the wall is tangent to the face of a box-tree node
+    /// holding the hole (the bracket's cross hole at x = 22): the node's box distance rounds
+    /// to 3.6e-15 there, which once hid the hole from the zero rule.
+    #[test]
+    fn surface_on_a_tree_nodes_face() {
+        let s = crate::read(include_str!("../../../tests/fixtures/bracket.csg"), &Options::default()).unwrap().solid;
+        let p = V3::new(22.0, 37.0, 24.0);
+        assert_eq!(s.sd(p), 0.0);
+        assert!(s.inside(p), "the wall of the cross hole belongs to the solid");
+        assert!(!s.surface_normals(p).is_empty());
+    }
+
     #[test]
     fn crack_is_inside_skin_is_outside() {
         let touching = solid("union() { cube(size = 10); multmatrix([[1, 0, 0, 10], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = 10); }");

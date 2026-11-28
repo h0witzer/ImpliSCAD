@@ -9,6 +9,7 @@
 //! - `check`: the caster against the exact field.
 
 pub mod cache;
+pub mod bake;
 pub mod gpu;
 pub mod source;
 pub mod window;
@@ -18,7 +19,7 @@ use isc_field::Solid;
 
 use crate::cache::Cache;
 use crate::gpu::{Camera, Renderer};
-use crate::source::{FieldSource, Model};
+use crate::source::{FieldSource, Model, Read};
 
 /// One frame drawn offscreen, with what drew it (for checking).
 pub struct Shot {
@@ -32,9 +33,9 @@ pub struct Shot {
 }
 
 /// One frame offscreen: the levels for the view baked, then drawn.
-pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), kernel: bool) -> Result<Shot, String> {
+pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), read: Read) -> Result<Shot, String> {
     let (device, queue, adapter) = gpu::headless()?;
-    let cache = Cache::new(Model::new(solid, kernel));
+    let cache = Cache::new(Model::new(solid, read));
     let b = cache.bounds();
     if b.is_empty() {
         return Err("the model is empty".into());
@@ -49,7 +50,17 @@ pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), kernel: bool)
     let read: usize = levels.iter().map(|l| l.1.bricks_read).sum();
     let ops: usize = levels.iter().map(|l| l.1.brick_ops).sum();
     let ops_max = levels.iter().map(|l| l.1.brick_ops_max).max().unwrap_or(0);
-    let tapes = if ops > 0 { format!(" from tapes of {:.1} instructions a brick (at most {ops_max}; the whole model's {})", ops as f64 / read.max(1) as f64, cache.src.tape().map_or(0, |t| t.ops.len())) } else { String::new() };
+    let on_gpu: usize = levels.iter().map(|l| l.1.bricks_gpu).sum();
+    let rechecked: usize = levels.iter().map(|l| l.1.rechecked).sum();
+    let tapes = if ops > 0 {
+        format!(
+            " from tapes of {:.1} instructions a brick (at most {ops_max}; the whole model's {}; {on_gpu} of {read} bricks on the GPU, {rechecked} nodes read again in double precision)",
+            ops as f64 / read.max(1) as f64,
+            cache.src.tape().map_or(0, |t| t.ops.len())
+        )
+    } else {
+        String::new()
+    };
     let mut r = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
     let refs: Vec<&cache::Level> = levels.iter().map(|l| &l.0).collect();
     let origin = levels.last().map_or(V3::ZERO, |l| l.0.lo);

@@ -117,21 +117,23 @@ impl<T> Union<T, Aabb> {
 
 impl<T> Union<T, Aabb> {
     /// The operands whose own boxes hold or touch p (box distance <= 0): the only ones whose
-    /// term can be at or below zero there. Found through the box tree.
+    /// term can be at or below zero there. Found through the box tree, by exact comparisons
+    /// (`Aabb::holds`): a box distance rounded a hair above zero once hid an operand whose
+    /// surface touched a tree node's face, and the zero rule read nothing there.
     pub fn touching(&self, p: V3) -> Vec<usize> {
         if self.tree.is_empty() {
-            return (0..self.kids.len()).filter(|&k| self.boxes[k].sd(p) <= 0.0).collect();
+            return (0..self.kids.len()).filter(|&k| self.boxes[k].holds(p)).collect();
         }
         let mut out = Vec::new();
         let mut stack = vec![0u32];
         while let Some(i) = stack.pop() {
             let n = self.tree[i as usize];
-            if n.bb.sd(p) > 0.0 {
+            if !n.bb.holds(p) {
                 continue;
             }
             if n.count > 0 {
                 for &k in &self.order[n.start as usize..(n.start + n.count) as usize] {
-                    if self.boxes[k as usize].sd(p) <= 0.0 {
+                    if self.boxes[k as usize].holds(p) {
                         out.push(k as usize);
                     }
                 }
