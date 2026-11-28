@@ -151,6 +151,18 @@ when its file changes. `view --shot --check` compares every pixel's ray with the
 field (README table).
 
 Still to do for M1:
+- **Screen-space detail, measured and set aside** (2026-11-27). Levels about the orbit
+  target with cells a pixel wide there, each twice the last, already are screen-space
+  detail for an orbiting view (as clipmaps about a game's player are): a 64-brick level
+  spans about the screen at its own resolution. Two alternatives were built and measured
+  against that on the bracket and the 1,000-hole plate. Placing each level along the line
+  of sight where its cells are a pixel wide (at twice the size, to reach the screen's
+  edges) with the caster choosing a level per ray by its footprint baked 4 to 5 times the
+  bricks (234,810 against 59,368 on the plate zoomed 6x) and drew no faster. Leaving out
+  the bricks the view cannot see saved 0 to 17 % of bricks but made orbiting bake again past
+  a few degrees of turn, where orbiting baked nothing before. Neither was kept. Bake time is
+  the kernel reading every operand at every node (next item); frame time is per-pixel work
+  in the caster, to be profiled.
 - **Per-brick operand lists** (Keeter's per-tile pruning): the kernel evaluates every union
   operand at every node, so the 1,000-hole plate reads slower on the GPU than the CPU.
 - **Kept box decisions and scrolling**: the cache keeps bricks across placements, but
