@@ -14,6 +14,7 @@ commands:
   view                     a window on the model, drawn from its cached field; reloads on save
          [--shot <out.png>] one frame offscreen instead  [--size <w>x<h>] [--az <deg>] [--el <deg>] [--zoom <k>]
          [--check]          with --shot: every ray against the exact field
+         [--bench <n>]      with --shot: the GPU's time a frame over n frames (ISC_CASTER_FLAGS switches stages off)
          [--cpu]            read the cache's bricks on the CPU, not the GPU kernel
   info                     the tree: nodes, exactness, bounds, notes
   mesh   -o <out.stl>      a closed mesh read off the field  [--cell <mm>]
@@ -225,6 +226,9 @@ fn view(a: &Args) -> Result<(), String> {
     println!("{line}");
     let img = isc_render::Image { width: w, height: h, rgb, steps: 0 };
     std::fs::write(&shot, img.png()).map_err(|e| format!("{shot}: {e}"))?;
+    if let Some(n) = a.flag::<u32>("bench")? {
+        println!("bench: {:.1} ms a frame over {n} frames (ISC_CASTER_FLAGS={})", r.bench(w, h, n)?, std::env::var("ISC_CASTER_FLAGS").unwrap_or_else(|_| "0".into()));
+    }
     if check {
         let b = cache.bounds();
         let floor = (b.size().len() * 1e-6).log2().floor() as i32;

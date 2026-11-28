@@ -80,12 +80,16 @@ R reloads.
 `--check` traces every pixel's ray through the exact field as well and compares. Measured
 (900 x 600 unless noted):
 
-| Model | Levels and cells | Bake | Frame | Deepest a ray passes into material | Farthest a hit lies in air |
+| Model | Levels and cells | Bake | Frame (GPU) | Deepest a ray passes into material | Farthest a hit lies in air |
 |---|---|---|---|---|---|
-| bracket | 1 level, 0.125 mm | 1.4 s (21.8M nodes on the GPU) | 69 ms | 0.25 cells | 0.29 cells |
-| bracket, zoomed 8x | 4 levels, 0.016 to 0.125 mm | 4.5 s | 178 ms | about half a cell | 0.06 cells |
-| flush-cut hole | 1 level, 0.031 mm | 1.3 s | 73 ms | none | 0.01 cells |
-| 1,000-hole plate, 1200 x 800 | 2 levels, 0.25 and 0.5 mm | 1.3 s GPU, 0.84 s CPU | 84 ms | 0.51 cells | |
+| bracket | 1 level, 0.125 mm | 1.4 s (21.8M nodes on the GPU) | 9.2 ms | 0.25 cells | 0.29 cells |
+| bracket, zoomed 8x | 4 levels, 0.016 to 0.125 mm | 4.5 s | 17.3 ms | about half a cell | 0.06 cells |
+| flush-cut hole | 1 level, 0.031 mm | 1.0 s | 7.6 ms | none | 0.01 cells |
+| 1,000-hole plate, 1200 x 800 | 2 levels, 0.25 and 0.5 mm | 1.3 s GPU, 0.84 s CPU | 7.5 ms | 0.51 cells | |
+
+Frames are `view --shot --bench 30`: the GPU's time a frame, averaged over 30 frames into
+one target. (Numbers first published here were single offscreen shots, which count the
+target's setup and the read back, and were 5 to 10 times too high.)
 
 The cache rounds sharp edges by a fraction of a cell (convex edges in, concave edges out),
 as ImplicitCAM's measured for its stock; no ray passes through the model. The 1,000-hole

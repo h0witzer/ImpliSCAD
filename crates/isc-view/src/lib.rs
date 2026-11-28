@@ -57,7 +57,7 @@ pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), gpu_reads: bo
     let cells: Vec<String> = levels.iter().map(|l| format!("{}", l.0.h)).collect();
     let reads = cache.src.adapter.clone().unwrap_or_else(|| "the CPU".into());
     let line = format!(
-        "{adapter}: {} levels (cells {} mm{}), {bricks} bricks with values, {nodes} nodes read on {reads} in {bake:.2} s; frame {w} x {h} in {:.0} ms",
+        "{adapter}: {} levels (cells {} mm{}), {bricks} bricks with values, {nodes} nodes read on {reads} in {bake:.2} s; a first frame of {w} x {h} with its setup and read back in {:.0} ms (`--bench` for frame time)",
         levels.len(),
         cells.join(", "),
         if dropped > 0 { format!("; the finest {dropped} left out for GPU memory") } else { String::new() },

@@ -161,8 +161,14 @@ Still to do for M1:
   bricks (234,810 against 59,368 on the plate zoomed 6x) and drew no faster. Leaving out
   the bricks the view cannot see saved 0 to 17 % of bricks but made orbiting bake again past
   a few degrees of turn, where orbiting baked nothing before. Neither was kept. Bake time is
-  the kernel reading every operand at every node (next item); frame time is per-pixel work
-  in the caster, to be profiled.
+  the kernel reading every operand at every node (next item).
+- **Frame time, measured** (`view --shot --bench`, stages switched off with
+  ISC_CASTER_FLAGS): 7.5 to 17 ms a frame at 900 x 600 to 1200 x 800 on an AMD integrated
+  GPU, 30 ms on the 1,000-hole plate zoomed 6x. There, the in-cell solve is about 40 % of the
+  frame and smooth lighting nearly nothing; each level alone draws in 10 to 12 ms but four
+  together in 30, so the stitching between levels is worth a look. The window's stutter is
+  not frame time: it is the window's thread replacing buffers and copying tens of megabytes
+  when levels arrive (staging uploads off that thread, as icam-sim does, is the fix).
 - **Per-brick operand lists** (Keeter's per-tile pruning): the kernel evaluates every union
   operand at every node, so the 1,000-hole plate reads slower on the GPU than the CPU.
 - **Kept box decisions and scrolling**: the cache keeps bricks across placements, but

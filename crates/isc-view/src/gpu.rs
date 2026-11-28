@@ -66,6 +66,7 @@ struct ViewU {
     eye: [f32; 4],
     light: [f32; 4],
     base: [f32; 4],
+    flags: [u32; 4],
 }
 
 #[repr(C)]
@@ -267,6 +268,7 @@ impl Renderer {
             eye: f4(cam.eye() - self.origin, 0.0),
             light: f4(light, 0.0),
             base: [0.56, 0.64, 0.74, 1.0],
+            flags: [std::env::var("ISC_CASTER_FLAGS").ok().and_then(|v| v.parse().ok()).unwrap_or(0), 0, 0, 0],
         };
         self.queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&v));
     }
@@ -329,6 +331,35 @@ impl Renderer {
             out.extend_from_slice(&data[o..o + (w * texel) as usize]);
         }
         Ok(out)
+    }
+
+    /// Milliseconds a frame takes on the GPU: n frames of w x h drawn into one target, each
+    /// waited for, after one to warm up. For measuring; the caster's stages can be switched
+    /// off one at a time with ISC_CASTER_FLAGS (caster.wgsl, `View.flags`).
+    pub fn bench(&self, w: u32, h: u32, n: u32) -> Result<f64, String> {
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bench"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let tv = tex.create_view(&Default::default());
+        let wait = || self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(60)) }).map(|_| ()).map_err(|e| format!("GPU did not finish: {e}"));
+        let mut t = std::time::Instant::now();
+        for i in 0..=n {
+            if i == 1 {
+                t = std::time::Instant::now();
+            }
+            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bench") });
+            self.pass(&mut enc, &tv, &self.pipeline);
+            self.queue.submit([enc.finish()]);
+            wait()?;
+        }
+        Ok(t.elapsed().as_secs_f64() * 1e3 / n.max(1) as f64)
     }
 
     /// A frame offscreen, as RGB rows from the top. The renderer must have been made for

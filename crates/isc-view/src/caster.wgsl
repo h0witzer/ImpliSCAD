@@ -33,6 +33,10 @@ struct View {
     light: vec4<f32>,
     // The model's color (xyz).
     base: vec4<f32>,
+    // x: switches for measuring the caster, stage by stage (0 in use; see `Renderer::bench`):
+    // 1 flat light (no smooth normal), 2 no hit search, 4 no in-cell solve, 8 the coarsest
+    // level alone, 16 the finest level alone.
+    flags: vec4<u32>,
 };
 
 const MAX_LEVELS: u32 = 16u;
@@ -221,6 +225,9 @@ fn march(slot: u32, base: vec3<f32>, h: f32, o: vec3<f32>, d: vec3<f32>, inv: ve
             let cl = base + vec3<f32>(c) * h;
             let q0 = (o + d * t - cl) / h;
             let dq = d * (te - t) / h;
+            if ((V.flags.x & 4u) != 0u) {
+                return vec4<f32>(t, grad(a, b, vec3<f32>(0.5)));
+            }
             let u = cell_hit(a, b, q0, dq);
             if (u >= 0.0) {
                 let q = q0 + dq * u;
@@ -347,7 +354,17 @@ fn trace_ray(ndc: vec2<f32>) -> Hit {
     let d = normalize(V.fwd.xyz + ndc.x * V.right.xyz + ndc.y * V.up.xyz);
     var hit = Hit(-1.0, vec3<f32>(0.0), 0.0, AIR, vec3<f32>(0.0), o, d, 0u);
     let inv = reciprocal(d);
-    let n = level_count();
+    var n = level_count();
+    var only = 0xffffffffu;
+    if ((V.flags.x & 8u) != 0u) {
+        only = n - 1u;
+    }
+    if ((V.flags.x & 16u) != 0u) {
+        only = 0u;
+    }
+    if ((V.flags.x & 2u) != 0u) {
+        n = 0u;
+    }
     // Where the ray is in each level.
     var enter: array<f32, 16>;
     var leave: array<f32, 16>;
@@ -355,7 +372,7 @@ fn trace_ray(ndc: vec2<f32>) -> Hit {
     for (var i = 0u; i < n; i++) {
         let lv = L.level[i];
         let s = slab(o, inv, lv.lo.xyz, lv.lo.xyz + vec3<f32>(lv.dims.xyz) * 8.0 * lv.lo.w);
-        let ok = s.x <= s.y && s.y >= 0.0;
+        let ok = s.x <= s.y && s.y >= 0.0 && (only == 0xffffffffu || only == i);
         enter[i] = select(BIG, max(s.x, 0.0), ok);
         leave[i] = select(-BIG, s.y, ok);
         t = min(t, enter[i]);
@@ -494,7 +511,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     }
     let p = hit.o + hit.d * hit.t;
     var lit = hit.n;
-    if (hit.slot != AIR) {
+    if (hit.slot != AIR && (V.flags.x & 1u) == 0u) {
         let cell_px = hit.h / max(hit.t * length(V.up.xyz) * ndc_px, 1e-12);
         let w = smoothstep(0.5 * FACET_PX, FACET_PX, cell_px) * (1.0 - smoothstep(SMOOTH_PX, 2.0 * SMOOTH_PX, cell_px));
         if (w > 0.0) {
