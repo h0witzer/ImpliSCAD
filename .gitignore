@@ -1,0 +1,5 @@
+/target
+/out
+*.stl
+*.png
+!docs/**/*.png

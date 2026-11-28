@@ -1,0 +1,18 @@
+[package]
+name = "isc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The impliscad command: read a model, report it, mesh it, draw it, write its kernel"
+
+[[bin]]
+name = "impliscad"
+path = "src/main.rs"
+
+[dependencies]
+isc-csg.workspace = true
+isc-field.workspace = true
+isc-gpu.workspace = true
+isc-mesh.workspace = true
+isc-render.workspace = true
+isc-wgsl.workspace = true

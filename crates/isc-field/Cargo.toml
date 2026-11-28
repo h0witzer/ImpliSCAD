@@ -1,0 +1,9 @@
+[package]
+name = "isc-field"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The field tree: exact signed distances of OpenSCAD's primitives, transforms and booleans, lowered from the evaluated CSG tree"
+
+[dependencies]
+isc-csg.workspace = true

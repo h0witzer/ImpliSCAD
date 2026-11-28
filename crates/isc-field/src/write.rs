@@ -1,0 +1,136 @@
+//! The field tree written back as canonical CSG text: ImpliSCAD's field file.
+//!
+//! The file is the lowered tree (every `$fn` already decided, every transform folded) in
+//! the same grammar OpenSCAD writes, so OpenSCAD itself opens it, and reading it back
+//! gives the same field bit for bit.
+
+use isc_csg::{Arg, Call, Value};
+
+use crate::geom::{Affine, Affine2};
+use crate::solid::{Shape2, Solid};
+
+fn call(name: &str, args: Vec<(&str, Value)>, children: Vec<Call>) -> Call {
+    Call { name: name.into(), modifiers: Vec::new(), args: args.into_iter().map(|(n, value)| Arg { name: Some(n.into()), value }).collect(), children, line: 0 }
+}
+
+fn n(x: f64) -> Value {
+    Value::Num(x)
+}
+
+fn nums(v: &[f64]) -> Value {
+    Value::Vec(v.iter().map(|&x| n(x)).collect())
+}
+
+fn matrix3(m: &Affine) -> Value {
+    Value::Vec(vec![
+        nums(&[m.m[0][0], m.m[0][1], m.m[0][2], m.t.x]),
+        nums(&[m.m[1][0], m.m[1][1], m.m[1][2], m.t.y]),
+        nums(&[m.m[2][0], m.m[2][1], m.m[2][2], m.t.z]),
+        nums(&[0.0, 0.0, 0.0, 1.0]),
+    ])
+}
+
+fn matrix2(m: &Affine2) -> Value {
+    Value::Vec(vec![nums(&[m.m[0][0], m.m[0][1], 0.0, m.t.x]), nums(&[m.m[1][0], m.m[1][1], 0.0, m.t.y]), nums(&[0.0, 0.0, 1.0, 0.0]), nums(&[0.0, 0.0, 0.0, 1.0])])
+}
+
+/// Flattens a union's operands into the children of the call that holds them.
+fn operands3(s: &Solid) -> Vec<Call> {
+    match s {
+        Solid::Union(u) => u.kids.iter().map(solid).collect(),
+        other => vec![solid(other)],
+    }
+}
+
+fn operands2(s: &Shape2) -> Vec<Call> {
+    match s {
+        Shape2::Union(u) => u.kids.iter().map(shape).collect(),
+        other => vec![shape(other)],
+    }
+}
+
+pub fn solid(s: &Solid) -> Call {
+    match s {
+        Solid::Empty => call("group", vec![], vec![]),
+        Solid::Sphere { r } => call("sphere", vec![("r", n(*r))], vec![]),
+        Solid::Cuboid { half } => call("cube", vec![("size", nums(&[2.0 * half.x, 2.0 * half.y, 2.0 * half.z])), ("center", Value::Bool(true))], vec![]),
+        Solid::Frustum { h, r1, r2 } => call("cylinder", vec![("h", n(*h)), ("r1", n(*r1)), ("r2", n(*r2)), ("center", Value::Bool(false))], vec![]),
+        Solid::Extrude { shape: s2, h } => call("linear_extrude", vec![("height", n(*h)), ("center", Value::Bool(false))], vec![shape(s2)]),
+        Solid::Revolve(r) => call("rotate_extrude", vec![("angle", n(360.0))], vec![shape(&r.shape)]),
+        Solid::Polyhedron(m) => call(
+            "polyhedron",
+            vec![
+                ("points", Value::Vec(m.points.iter().map(|p| nums(&[p.x, p.y, p.z])).collect())),
+                ("faces", Value::Vec(m.tris.iter().map(|t| nums(&[t[0] as f64, t[1] as f64, t[2] as f64])).collect())),
+            ],
+            vec![],
+        ),
+        Solid::Transform(t) => call("multmatrix", vec![("m", matrix3(&t.to_parent))], vec![solid(&t.child)]),
+        Solid::Union(u) => call("union", vec![], u.kids.iter().map(solid).collect()),
+        Solid::Intersection(k) => call("intersection", vec![], k.iter().map(solid).collect()),
+        Solid::Difference(d) => {
+            let mut kids = vec![solid(&d.0)];
+            kids.extend(operands3(&d.1));
+            call("difference", vec![], kids)
+        }
+    }
+}
+
+pub fn shape(s: &Shape2) -> Call {
+    match s {
+        Shape2::Empty => call("group", vec![], vec![]),
+        Shape2::Circle { r } => call("circle", vec![("r", n(*r))], vec![]),
+        Shape2::Rect { half } => call("square", vec![("size", nums(&[2.0 * half.x, 2.0 * half.y])), ("center", Value::Bool(true))], vec![]),
+        Shape2::Polygon(p) => call(
+            "polygon",
+            vec![
+                ("points", Value::Vec(p.points.iter().map(|q| nums(&[q.x, q.y])).collect())),
+                ("paths", Value::Vec(p.paths.iter().map(|path| Value::Vec(path.iter().map(|&i| n(i as f64)).collect())).collect())),
+            ],
+            vec![],
+        ),
+        // Edges exist only inside a revolve's field, which writes its shape instead.
+        Shape2::Edges(_) => unreachable!("edge sets are never written"),
+        Shape2::Transform(t) => call("multmatrix", vec![("m", matrix2(&t.to_parent))], vec![shape(&t.child)]),
+        Shape2::Union(u) => call("union", vec![], u.kids.iter().map(shape).collect()),
+        Shape2::Intersection(k) => call("intersection", vec![], k.iter().map(shape).collect()),
+        Shape2::Difference(d) => {
+            let mut kids = vec![shape(&d.0)];
+            kids.extend(operands2(&d.1));
+            call("difference", vec![], kids)
+        }
+    }
+}
+
+/// The field file's text.
+pub fn field_file(s: &Solid, source: &str) -> String {
+    let mut out = format!("// ImpliSCAD field file v0, lowered from {source}\n// Every circle is exact; $fn has been decided. OpenSCAD opens this file too.\n");
+    out.push_str(&isc_csg::write(&[solid(s)]));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::geom::V3;
+    use crate::lower::{lower, Options};
+
+    #[test]
+    fn round_trip_is_bitwise() {
+        let src = "difference() {
+            cube(size = [10, 8, 6], center = false);
+            multmatrix([[0.6, -0.8, 0, 5], [0.8, 0.6, 0, 4], [0, 0, 1, -1], [0, 0, 0, 1]]) {
+                cylinder($fn = 6, h = 8, r1 = 2, r2 = 2, center = false);
+                multmatrix([[2, 0, 0, 1], [0, 1, 0, 0], [0, 0, 1, 3], [0, 0, 0, 1]]) sphere(r = 1.5);
+            }
+            rotate_extrude() { polygon(points = [[0, 0], [3, 0], [0, 4]]); }
+            linear_extrude(height = 2) { difference() { circle(r = 3); square(size = [1, 1]); } }
+        }";
+        let a = lower(&isc_csg::parse(src).unwrap(), &Options::default()).unwrap().solid;
+        let text = super::field_file(&a, "test");
+        let b = lower(&isc_csg::parse(&text).unwrap(), &Options::default()).unwrap().solid;
+        for i in 0..500 {
+            let p = V3::new((i as f64 * 0.731).sin() * 8.0 + 5.0, (i as f64 * 0.377).cos() * 7.0 + 4.0, (i as f64 * 0.191).sin() * 5.0 + 3.0);
+            assert_eq!(a.sd(p).to_bits(), b.sd(p).to_bits(), "at {p:?}\n{text}");
+        }
+    }
+}

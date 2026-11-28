@@ -1,0 +1,13 @@
+[package]
+name = "isc-wgsl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The field tree as straight-line WGSL: one generated kernel per model"
+
+[dependencies]
+isc-field.workspace = true
+
+[dev-dependencies]
+isc-csg.workspace = true
+naga = { version = "30.0.1", features = ["wgsl-in"] }

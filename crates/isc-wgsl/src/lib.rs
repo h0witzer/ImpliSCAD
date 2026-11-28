@@ -1,0 +1,327 @@
+//! The field tree as WGSL: one generated module per model, with
+//! `fn isc_field(p: vec3<f32>) -> f32`.
+//!
+//! The tree is written out as straight-line code: every node becomes a few `let`
+//! statements with its constants inlined, so the kernel interprets no tape and branches
+//! only inside the polygon and mesh loops. Polygons and meshes are module-scope private
+//! arrays read by a function of their own. The values are the CPU reference's
+//! (`isc_field::Solid::sd`) in single precision; unions evaluate every operand where the
+//! CPU skips the far ones, which gives the same value.
+
+use std::fmt::Write;
+
+use isc_field::geom::{Affine, Affine2, V2, V3};
+use isc_field::solid::{Polyhedron, Shape2, Solid};
+
+/// What WGSL reads as the empty set's value: past any distance in a model, finite in f32.
+const FAR: f32 = 1.0e30;
+
+const PRELUDE: &str = r#"
+fn isc_box(p: vec3<f32>, h: vec3<f32>) -> f32 {
+    let q = abs(p) - h;
+    return length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+fn isc_aabb(p: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32 {
+    return isc_box(p - (lo + hi) * 0.5, (hi - lo) * 0.5);
+}
+
+fn isc_rect(p: vec2<f32>, h: vec2<f32>) -> f32 {
+    let q = abs(p) - h;
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
+}
+
+fn isc_aabb2(p: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>) -> f32 {
+    return isc_rect(p - (lo + hi) * 0.5, (hi - lo) * 0.5);
+}
+
+fn isc_frustum(p: vec3<f32>, hh: f32, r1: f32, r2: f32) -> f32 {
+    let q = vec2<f32>(length(p.xy), p.z);
+    let k1 = vec2<f32>(r2, hh);
+    let k2 = vec2<f32>(r2 - r1, 2.0 * hh);
+    let ca = vec2<f32>(q.x - min(q.x, select(r2, r1, q.y < 0.0)), abs(q.y) - hh);
+    let cb = q - k1 + k2 * clamp(dot(k1 - q, k2) / dot(k2, k2), 0.0, 1.0);
+    let s = select(1.0, -1.0, cb.x < 0.0 && ca.y < 0.0);
+    return s * sqrt(min(dot(ca, ca), dot(cb, cb)));
+}
+
+fn isc_extrude(d: f32, wz: f32) -> f32 {
+    return min(max(d, wz), 0.0) + length(max(vec2<f32>(d, wz), vec2<f32>(0.0)));
+}
+
+fn isc_seg2(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let ab = b - a;
+    let l2 = dot(ab, ab);
+    var t = 0.0;
+    if (l2 > 0.0) {
+        t = clamp(dot(p - a, ab) / l2, 0.0, 1.0);
+    }
+    return length(p - a - ab * t);
+}
+
+fn isc_crosses(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> bool {
+    if ((a.y > p.y) == (b.y > p.y)) {
+        return false;
+    }
+    let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
+    return p.x < x;
+}
+
+fn isc_tri_closest(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) { return a; }
+    let bp = p - b;
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) { return b; }
+    let vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) { return a + ab * (d1 / (d1 - d3)); }
+    let cp = p - c;
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) { return c; }
+    let vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) { return a + ac * (d2 / (d2 - d6)); }
+    let va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    let den = 1.0 / (va + vb + vc);
+    return a + ab * (vb * den) + ac * (vc * den);
+}
+
+fn isc_solid_angle(p: vec3<f32>, a0: vec3<f32>, b0: vec3<f32>, c0: vec3<f32>) -> f32 {
+    let a = a0 - p;
+    let b = b0 - p;
+    let c = c0 - p;
+    let la = length(a);
+    let lb = length(b);
+    let lc = length(c);
+    let num = dot(a, cross(b, c));
+    let den = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
+    return 2.0 * atan2(num, den);
+}
+"#;
+
+fn f(x: f64) -> String {
+    let v = x as f32;
+    let s = if v.is_finite() { format!("{v:?}") } else if v > 0.0 { format!("{FAR:?}") } else { format!("-{FAR:?}") };
+    if s.starts_with('-') {
+        format!("({s})")
+    } else {
+        s
+    }
+}
+
+fn v3(v: V3) -> String {
+    format!("vec3<f32>({}, {}, {})", f(v.x), f(v.y), f(v.z))
+}
+
+fn v2(v: V2) -> String {
+    format!("vec2<f32>({}, {})", f(v.x), f(v.y))
+}
+
+fn mat3(m: &Affine) -> String {
+    let col = |c: usize| format!("vec3<f32>({}, {}, {})", f(m.m[0][c]), f(m.m[1][c]), f(m.m[2][c]));
+    format!("mat3x3<f32>({}, {}, {})", col(0), col(1), col(2))
+}
+
+fn mat2(m: &Affine2) -> String {
+    format!("mat2x2<f32>(vec2<f32>({}, {}), vec2<f32>({}, {}))", f(m.m[0][0]), f(m.m[1][0]), f(m.m[0][1]), f(m.m[1][1]))
+}
+
+struct Gen {
+    globals: String,
+    body: String,
+    next: usize,
+    tables: usize,
+}
+
+impl Gen {
+    fn var(&mut self, prefix: &str) -> String {
+        self.next += 1;
+        format!("{prefix}{}", self.next)
+    }
+
+    fn emit(&mut self, prefix: &str, expr: String) -> String {
+        let v = self.var(prefix);
+        let _ = writeln!(self.body, "    let {v} = {expr};");
+        v
+    }
+
+    fn solid(&mut self, s: &Solid, p: &str) -> String {
+        match s {
+            Solid::Empty => self.emit("v", f(f64::INFINITY)),
+            Solid::Sphere { r } => self.emit("v", format!("length({p}) - {}", f(*r))),
+            Solid::Cuboid { half } => self.emit("v", format!("isc_box({p}, {})", v3(*half))),
+            Solid::Frustum { h, r1, r2 } => self.emit("v", format!("isc_frustum({p} - vec3<f32>(0.0, 0.0, {}), {}, {}, {})", f(h / 2.0), f(h / 2.0), f(*r1), f(*r2))),
+            Solid::Extrude { shape, h } => {
+                let q = self.emit("q", format!("{p}.xy"));
+                let d = self.shape(shape, &q);
+                self.emit("v", format!("isc_extrude({d}, abs({p}.z - {}) - {})", f(h / 2.0), f(h / 2.0)))
+            }
+            Solid::Revolve(r) => {
+                let q = self.emit("q", format!("vec2<f32>(length({p}.xy), {p}.z)"));
+                self.shape(&r.field, &q)
+            }
+            Solid::Polyhedron(m) => {
+                let fun = self.mesh_fn(m);
+                self.emit("v", format!("{fun}({p})"))
+            }
+            Solid::Transform(t) => {
+                let q = self.emit("p", format!("{} * {p} + {}", mat3(&t.to_child), v3(t.to_child.t)));
+                let c = self.solid(&t.child, &q);
+                self.emit("v", format!("{c} / {}", f(t.norm)))
+            }
+            Solid::Union(u) => {
+                let mut acc: Option<String> = None;
+                for (k, b) in u.kids.iter().zip(&u.boxes) {
+                    let c = self.solid(k, p);
+                    let w = self.emit("v", format!("max({c}, isc_aabb({p}, {}, {}))", v3(b.min), v3(b.max)));
+                    acc = Some(match acc {
+                        None => w,
+                        Some(a) => self.emit("v", format!("min({a}, {w})")),
+                    });
+                }
+                acc.unwrap_or_else(|| self.emit("v", f(f64::INFINITY)))
+            }
+            Solid::Intersection(kids) => {
+                let mut acc: Option<String> = None;
+                for k in kids {
+                    let c = self.solid(k, p);
+                    acc = Some(match acc {
+                        None => c,
+                        Some(a) => self.emit("v", format!("max({a}, {c})")),
+                    });
+                }
+                acc.unwrap_or_else(|| self.emit("v", f(f64::INFINITY)))
+            }
+            Solid::Difference(d) => {
+                let a = self.solid(&d.0, p);
+                let b = self.solid(&d.1, p);
+                self.emit("v", format!("max({a}, -{b})"))
+            }
+        }
+    }
+
+    fn shape(&mut self, s: &Shape2, q: &str) -> String {
+        match s {
+            Shape2::Empty => self.emit("d", f(f64::INFINITY)),
+            Shape2::Circle { r } => self.emit("d", format!("length({q}) - {}", f(*r))),
+            Shape2::Rect { half } => self.emit("d", format!("isc_rect({q}, {})", v2(*half))),
+            Shape2::Polygon(p) => {
+                let edges: Vec<[V2; 2]> = p.edges().map(|(a, b)| [a, b]).collect();
+                let fun = self.edges_fn(&edges);
+                self.emit("d", format!("{fun}({q})"))
+            }
+            Shape2::Edges(e) => {
+                let fun = self.edges_fn(&e.edges);
+                self.emit("d", format!("{fun}({q})"))
+            }
+            Shape2::Transform(t) => {
+                let r = self.emit("q", format!("{} * {q} + {}", mat2(&t.to_child), v2(t.to_child.t)));
+                let c = self.shape(&t.child, &r);
+                self.emit("d", format!("{c} / {}", f(t.norm)))
+            }
+            Shape2::Union(u) => {
+                let mut acc: Option<String> = None;
+                for (k, b) in u.kids.iter().zip(&u.boxes) {
+                    let c = self.shape(k, q);
+                    let w = self.emit("d", format!("max({c}, isc_aabb2({q}, {}, {}))", v2(b.min), v2(b.max)));
+                    acc = Some(match acc {
+                        None => w,
+                        Some(a) => self.emit("d", format!("min({a}, {w})")),
+                    });
+                }
+                acc.unwrap_or_else(|| self.emit("d", f(f64::INFINITY)))
+            }
+            Shape2::Intersection(kids) => {
+                let mut acc: Option<String> = None;
+                for k in kids {
+                    let c = self.shape(k, q);
+                    acc = Some(match acc {
+                        None => c,
+                        Some(a) => self.emit("d", format!("max({a}, {c})")),
+                    });
+                }
+                acc.unwrap_or_else(|| self.emit("d", f(f64::INFINITY)))
+            }
+            Shape2::Difference(d) => {
+                let a = self.shape(&d.0, q);
+                let b = self.shape(&d.1, q);
+                self.emit("d", format!("max({a}, -{b})"))
+            }
+        }
+    }
+
+    fn edges_fn(&mut self, edges: &[[V2; 2]]) -> String {
+        self.tables += 1;
+        let (t, fun, n) = (format!("ISC_EDGES_{}", self.tables), format!("isc_edges_{}", self.tables), edges.len());
+        let items: Vec<String> = edges.iter().map(|e| format!("vec4<f32>({}, {}, {}, {})", f(e[0].x), f(e[0].y), f(e[1].x), f(e[1].y))).collect();
+        let _ = write!(
+            self.globals,
+            "\nvar<private> {t}: array<vec4<f32>, {n}> = array<vec4<f32>, {n}>(\n    {}\n);\n\nfn {fun}(q: vec2<f32>) -> f32 {{\n    var d = {far};\n    var inside = false;\n    for (var i = 0u; i < {n}u; i++) {{\n        let e = {t}[i];\n        d = min(d, isc_seg2(q, e.xy, e.zw));\n        if (isc_crosses(q, e.xy, e.zw)) {{ inside = !inside; }}\n    }}\n    return select(d, -d, inside);\n}}\n",
+            items.join(",\n    "),
+            far = f(f64::INFINITY),
+        );
+        fun
+    }
+
+    fn mesh_fn(&mut self, m: &Polyhedron) -> String {
+        self.tables += 1;
+        let (t, fun, n) = (format!("ISC_TRIS_{}", self.tables), format!("isc_mesh_{}", self.tables), m.tris.len());
+        let items: Vec<String> = m.tris.iter().flat_map(|tri| tri.iter().map(|&i| v3(m.points[i as usize]))).collect();
+        let _ = write!(
+            self.globals,
+            "\nvar<private> {t}: array<vec3<f32>, {}> = array<vec3<f32>, {}>(\n    {}\n);\n\nfn {fun}(p: vec3<f32>) -> f32 {{\n    var d2 = {far};\n    var w = 0.0;\n    for (var i = 0u; i < {n}u; i++) {{\n        let a = {t}[3u * i];\n        let b = {t}[3u * i + 1u];\n        let c = {t}[3u * i + 2u];\n        let k = isc_tri_closest(p, a, b, c) - p;\n        d2 = min(d2, dot(k, k));\n        w += isc_solid_angle(p, a, b, c);\n    }}\n    let d = sqrt(d2);\n    return select(d, -d, abs(w / 12.566370614359172) > 0.5);\n}}\n",
+            3 * n,
+            3 * n,
+            items.join(",\n    "),
+            far = f(f64::INFINITY),
+        );
+        fun
+    }
+}
+
+/// The model's WGSL module: the prelude, its tables, and `isc_field`.
+pub fn generate(s: &Solid) -> String {
+    let mut g = Gen { globals: String::new(), body: String::new(), next: 0, tables: 0 };
+    let v = g.solid(s, "p");
+    let mut out = String::from("// Generated by ImpliSCAD from the field tree. Do not edit.\n");
+    out.push_str(PRELUDE);
+    out.push_str(&g.globals);
+    let _ = write!(out, "\nfn isc_field(p: vec3<f32>) -> f32 {{\n{}    return {v};\n}}\n", g.body);
+    out
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validate(src: &str) {
+        let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}\n{src}", e.emit_to_string(src)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+    }
+
+    #[test]
+    fn every_node_kind_validates() {
+        let src = "difference() {
+            cube(size = [10, 8, 6], center = false);
+            multmatrix([[0.6, -0.8, 0, 5], [0.8, 0.6, 0, 4], [0, 0, 1, -1], [0, 0, 0, 1]]) {
+                cylinder($fn = 6, h = 8, r1 = 2, r2 = 2, center = false);
+                cylinder(h = 8, r1 = 2, r2 = 1, center = false);
+                sphere($fn = 5, r = 1.5);
+            }
+            intersection() { sphere(r = 3); cube(size = 4, center = true); }
+            rotate_extrude() { polygon(points = [[0, 0], [3, 0], [0, 4]]); }
+            linear_extrude(height = 2) { difference() { circle(r = 3); square(size = [1, 1]); union() { circle(r = 0.2); square(0.1); } } }
+        }";
+        let m = isc_field::read(src, &isc_field::Options::default()).unwrap();
+        validate(&generate(&m.solid));
+    }
+}

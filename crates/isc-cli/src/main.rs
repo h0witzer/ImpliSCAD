@@ -1,0 +1,191 @@
+//! `impliscad`: OpenSCAD models read as exact fields.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use isc_field::{Model, Options, V3};
+
+const USAGE: &str = "\
+impliscad: OpenSCAD models as exact fields
+
+usage: impliscad <command> <model.csg|model.scad> [options]
+
+commands:
+  info                     the tree: nodes, exactness, bounds, notes
+  mesh   -o <out.stl>      a closed mesh read off the field  [--cell <mm>]
+  render -o <out.png>      a picture ray-cast from the field  [--size <w>x<h>] [--az <deg>] [--el <deg>]
+  field  -o <out.csg>      the lowered tree as a field file (OpenSCAD opens it too)
+  wgsl  [-o <out.wgsl>]    the model's generated GPU kernel
+  gpu-check                the GPU kernel against the CPU reference  [--points <n>]
+  eval   <x> <y> <z>       the field at one point
+
+options:
+  --fn-polygon-max <n>     the largest explicit $fn read as a polygon (default 8; 0 reads every circle exactly)
+
+A .scad file is run through OpenSCAD (`openscad`, or the OPENSCAD environment variable)
+to its .csg tree first; ImpliSCAD v0 reads OpenSCAD's evaluated tree, not the language.";
+
+struct Args {
+    cmd: String,
+    input: PathBuf,
+    out: Option<PathBuf>,
+    flags: Vec<(String, String)>,
+    rest: Vec<String>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut it = std::env::args().skip(1);
+    let cmd = it.next().ok_or(USAGE)?;
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        return Err(USAGE.into());
+    }
+    let mut input = None;
+    let mut out = None;
+    let mut flags = Vec::new();
+    let mut rest = Vec::new();
+    while let Some(a) = it.next() {
+        if a == "-o" {
+            out = Some(PathBuf::from(it.next().ok_or("-o needs a path")?));
+        } else if let Some(name) = a.strip_prefix("--") {
+            let v = it.next().ok_or(format!("--{name} needs a value"))?;
+            flags.push((name.to_string(), v));
+        } else if input.is_none() {
+            input = Some(PathBuf::from(a));
+        } else {
+            rest.push(a);
+        }
+    }
+    let input = input.ok_or(format!("{cmd}: which model?\n\n{USAGE}"))?;
+    Ok(Args { cmd, input, out, flags, rest })
+}
+
+impl Args {
+    fn flag<T: std::str::FromStr>(&self, name: &str) -> Result<Option<T>, String> {
+        match self.flags.iter().rev().find(|f| f.0 == name) {
+            None => Ok(None),
+            Some((_, v)) => v.parse().map(Some).map_err(|_| format!("--{name} {v} is not valid")),
+        }
+    }
+
+    fn out(&self) -> Result<&Path, String> {
+        self.out.as_deref().ok_or(format!("{} needs -o <path>", self.cmd))
+    }
+}
+
+/// The model's .csg text: read directly, or produced by OpenSCAD from a .scad file.
+fn csg_text(path: &Path) -> Result<String, String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext != "scad" {
+        return std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    let exe = std::env::var("OPENSCAD").unwrap_or_else(|_| "openscad".into());
+    let tmp = std::env::temp_dir().join(format!("impliscad-{}.csg", std::process::id()));
+    let run = std::process::Command::new(&exe).arg("-o").arg(&tmp).arg(path).output().map_err(|e| format!("running {exe} to evaluate {}: {e} (install OpenSCAD, set OPENSCAD, or export the .csg yourself)", path.display()))?;
+    if !run.status.success() {
+        return Err(format!("{exe} failed on {}:\n{}", path.display(), String::from_utf8_lossy(&run.stderr)));
+    }
+    let text = std::fs::read_to_string(&tmp).map_err(|e| format!("{}: {e}", tmp.display()));
+    let _ = std::fs::remove_file(&tmp);
+    text
+}
+
+fn load(a: &Args) -> Result<Model, String> {
+    let opts = Options { fn_polygon_max: a.flag("fn-polygon-max")?.unwrap_or(Options::default().fn_polygon_max) };
+    let text = csg_text(&a.input)?;
+    isc_field::read(&text, &opts).map_err(|e| format!("{}: {e}", a.input.display()))
+}
+
+fn run() -> Result<(), String> {
+    let a = parse_args()?;
+    let m = load(&a)?;
+    for n in &m.notes {
+        eprintln!("note: {n}");
+    }
+    let s = &m.solid;
+    match a.cmd.as_str() {
+        "info" => {
+            let b = s.bounds();
+            println!("nodes:   {}", s.nodes());
+            println!("field:   {}", if s.exact() { "exact signed distance" } else { "a bound on the distance (sign and surface exact)" });
+            if b.is_empty() {
+                println!("bounds:  empty");
+            } else {
+                println!("bounds:  [{:.6}, {:.6}, {:.6}] to [{:.6}, {:.6}, {:.6}]", b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z);
+            }
+        }
+        "mesh" => {
+            let b = s.bounds();
+            let cell = a.flag("cell")?.unwrap_or_else(|| (b.size().len() / 256.0).max(1e-6));
+            let (mesh, r) = isc_mesh::mesh(s, cell)?;
+            let path = a.out()?;
+            let mut f = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?);
+            mesh.write_stl(&mut f, "ImpliSCAD: dual contouring of the exact field").map_err(|e| e.to_string())?;
+            println!("cell {cell} mm: {} cells near the surface, {} crossed, {} triangles, {} open edges, volume {:.6} mm^3, {:.2} s", r.cells, r.crossed, r.triangles, mesh.open_edges(), mesh.volume(), r.seconds);
+        }
+        "render" => {
+            let mut v = isc_render::View::default();
+            if let Some(size) = a.flag::<String>("size")? {
+                let (w, h) = size.split_once('x').ok_or("--size is <w>x<h>")?;
+                v.width = w.parse().map_err(|_| "--size width")?;
+                v.height = h.parse().map_err(|_| "--size height")?;
+            }
+            v.azimuth = a.flag("az")?.unwrap_or(v.azimuth);
+            v.elevation = a.flag("el")?.unwrap_or(v.elevation);
+            let t = std::time::Instant::now();
+            let img = isc_render::render(s, &v);
+            let path = a.out()?;
+            std::fs::write(path, img.png()).map_err(|e| format!("{}: {e}", path.display()))?;
+            println!("{} x {}: {} field steps, {:.2} s", img.width, img.height, img.steps, t.elapsed().as_secs_f64());
+        }
+        "field" => {
+            let path = a.out()?;
+            std::fs::write(path, isc_field::write::field_file(s, &a.input.display().to_string())).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        "wgsl" => {
+            let code = isc_wgsl::generate(s);
+            match &a.out {
+                Some(p) => std::fs::write(p, code).map_err(|e| format!("{}: {e}", p.display()))?,
+                None => print!("{code}"),
+            }
+        }
+        "gpu-check" => {
+            let k = isc_gpu::Kernel::new(s)?;
+            let n = a.flag("points")?.unwrap_or(1_000_000);
+            let c = isc_gpu::check(s, &k, n)?;
+            println!("{}: {} points, max |gpu - cpu| {:.3e} mm (model scale {:.3} mm), {} sign errors; gpu {:.3} s, cpu {:.3} s", k.adapter, c.points, c.max_error, c.scale, c.sign_errors, c.gpu_seconds, c.cpu_seconds);
+            if c.sign_errors > 0 {
+                return Err("the kernel disagrees with the reference in sign".into());
+            }
+        }
+        "bench" => {
+            let n: usize = a.flag("points")?.unwrap_or(200_000);
+            let pts = isc_gpu::sample_points(s, n);
+            let t = std::time::Instant::now();
+            let mut inside = 0usize;
+            for &p in &pts {
+                inside += (s.sd(p) < 0.0) as usize;
+            }
+            let dt = t.elapsed().as_secs_f64();
+            println!("{n} points through the box ({inside} inside): {:.3} us a point on one thread", dt / n as f64 * 1e6);
+        }
+        "eval" => {
+            let x: Vec<f64> = a.rest.iter().map(|v| v.parse().map_err(|_| format!("{v} is not a number"))).collect::<Result<_, _>>()?;
+            if x.len() != 3 {
+                return Err("eval takes x y z".into());
+            }
+            println!("{}", s.sd(V3::new(x[0], x[1], x[2])));
+        }
+        other => return Err(format!("unknown command {other:?}\n\n{USAGE}")),
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}

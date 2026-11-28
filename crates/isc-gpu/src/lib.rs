@@ -1,0 +1,181 @@
+//! The model's generated kernel on the GPU, and its check against the CPU reference.
+//!
+//! The kernel is single precision: `check` reports how far it lands from the
+//! double-precision field over points spread through and around the model, and how many
+//! points it reads on the other side of the surface (sign errors), which must be zero
+//! wherever the field is farther from zero than the rounding.
+
+use isc_field::geom::V3;
+use isc_field::Solid;
+
+const POINTS_AT_ONCE: usize = 64 * 65535;
+
+pub struct Kernel {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::ComputePipeline,
+    pub adapter: String,
+}
+
+/// The compute entry point wrapped around a model's `isc_field`.
+const ENTRY: &str = r#"
+@group(0) @binding(0) var<storage, read> isc_points: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> isc_values: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= arrayLength(&isc_values)) {
+        return;
+    }
+    isc_values[i] = isc_field(isc_points[i].xyz);
+}
+"#;
+
+impl Kernel {
+    /// Compiles the model's kernel, or says why there is no GPU to run it on.
+    pub fn new(s: &Solid) -> Result<Kernel, String> {
+        let code = format!("{}{ENTRY}", isc_wgsl::generate(s));
+        pollster::block_on(async {
+            let mut found = None;
+            for backends in [wgpu::Backends::VULKAN, wgpu::Backends::all()] {
+                let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+                desc.backends = backends;
+                let instance = wgpu::Instance::new(desc);
+                if let Ok(a) = instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }).await {
+                    found = Some(a);
+                    break;
+                }
+            }
+            let adapter = found.ok_or("no GPU adapter")?;
+            let info = adapter.get_info();
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor { label: Some("isc-gpu"), required_features: wgpu::Features::empty(), required_limits: adapter.limits(), ..Default::default() })
+                .await
+                .map_err(|e| format!("no GPU device: {e}"))?;
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("isc_field"), source: wgpu::ShaderSource::Wgsl(code.into()) });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("isc_field"), layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
+            if let Some(e) = scope.pop().await {
+                return Err(format!("the field kernel: {e}"));
+            }
+            Ok(Kernel { device, queue, pipeline, adapter: format!("{} ({:?})", info.name, info.backend) })
+        })
+    }
+
+    /// The field at each point, in single precision.
+    pub fn values(&self, pts: &[V3]) -> Result<Vec<f32>, String> {
+        use wgpu::util::DeviceExt;
+        let mut out = Vec::with_capacity(pts.len());
+        let layout = self.pipeline.get_bind_group_layout(0);
+        for chunk in pts.chunks(POINTS_AT_ONCE) {
+            let data: Vec<[f32; 4]> = chunk.iter().map(|p| [p.x as f32, p.y as f32, p.z as f32, 0.0]).collect();
+            let dev = &self.device;
+            let pbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("points"), contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::STORAGE });
+            let size = (chunk.len() * 4) as u64;
+            let obuf = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("values"), size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+            let rbuf = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("read"), size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("isc_field"),
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: pbuf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: obuf.as_entire_binding() }],
+            });
+            let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("isc_field") });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("isc_field"), timestamp_writes: None });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.dispatch_workgroups(chunk.len().div_ceil(64) as u32, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&obuf, 0, &rbuf, 0, size);
+            self.queue.submit([enc.finish()]);
+            rbuf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            dev.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(20)) }).map_err(|e| format!("GPU did not finish: {e}"))?;
+            let data = rbuf.slice(..).get_mapped_range().map_err(|e| format!("GPU results: {e:?}"))?;
+            out.extend_from_slice(bytemuck::cast_slice::<u8, f32>(&data));
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Check {
+    pub points: usize,
+    /// Largest |gpu - cpu| over the points.
+    pub max_error: f64,
+    /// The model's size, for reading `max_error` against.
+    pub scale: f64,
+    /// Points where the two disagree in sign while the CPU value is farther from zero
+    /// than single precision can resolve at that scale.
+    pub sign_errors: usize,
+    pub gpu_seconds: f64,
+    pub cpu_seconds: f64,
+}
+
+/// Points through and around the model's box, the same for every run.
+pub fn sample_points(s: &Solid, n: usize) -> Vec<V3> {
+    let bb = s.bounds().grow(s.bounds().size().len() * 0.1);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    (0..n).map(|_| bb.min + V3::new(next() * bb.size().x, next() * bb.size().y, next() * bb.size().z)).collect()
+}
+
+pub fn check(s: &Solid, k: &Kernel, n: usize) -> Result<Check, String> {
+    let pts = sample_points(s, n);
+    let t = std::time::Instant::now();
+    let gpu = k.values(&pts)?;
+    let gpu_seconds = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
+    let cpu: Vec<f64> = pts.iter().map(|&p| s.sd(p)).collect();
+    let cpu_seconds = t.elapsed().as_secs_f64();
+    let bb = s.bounds();
+    let scale = bb.size().len().max(bb.min.abs().max(bb.max.abs()).len());
+    let resolve = scale * 1e-5;
+    let mut max_error = 0.0f64;
+    let mut sign_errors = 0;
+    for (g, c) in gpu.iter().zip(&cpu) {
+        let g = *g as f64;
+        max_error = max_error.max((g - c).abs());
+        if c.abs() > resolve && (g < 0.0) != (*c < 0.0) {
+            sign_errors += 1;
+        }
+    }
+    Ok(Check { points: n, max_error, scale, sign_errors, gpu_seconds, cpu_seconds })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Skips without a GPU wgpu can open.
+    #[test]
+    fn kernel_matches_reference() {
+        let src = "difference() {
+            cube(size = [10, 8, 6], center = false);
+            multmatrix([[0.6, -0.8, 0, 5], [0.8, 0.6, 0, 4], [0, 0, 1, -1], [0, 0, 0, 1]]) {
+                cylinder($fn = 6, h = 8, r1 = 2, r2 = 2, center = false);
+                cylinder(h = 8, r1 = 2, r2 = 1, center = false);
+                sphere($fn = 5, r = 1.5);
+            }
+            rotate_extrude() { polygon(points = [[0, 0], [3, 0], [0, 4]]); }
+            linear_extrude(height = 2) { difference() { circle(r = 3); square(size = [1, 1]); } }
+        }";
+        let s = isc_field::read(src, &isc_field::Options::default()).unwrap().solid;
+        let k = match Kernel::new(&s) {
+            Ok(k) => k,
+            Err(e) if e.contains("no GPU") => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let c = check(&s, &k, 100_000).unwrap();
+        assert_eq!(c.sign_errors, 0);
+        assert!(c.max_error < c.scale * 1e-5, "max error {} at scale {}", c.max_error, c.scale);
+    }
+}

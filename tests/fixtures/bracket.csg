@@ -1,0 +1,39 @@
+// Written by hand in the form `openscad -o bracket.csg bracket.scad` produces:
+// an L bracket with a rib, counterbored holes, a hex nut pocket and a bead ring.
+group() {
+	difference() {
+		union() {
+			cube(size = [60, 40, 6], center = false);
+			multmatrix([[1, 0, 0, 0], [0, 1, 0, 34], [0, 0, 1, 0], [0, 0, 0, 1]]) {
+				cube(size = [60, 6, 40], center = false);
+			}
+			multmatrix([[0, 0, 1, 27], [1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1]]) {
+				linear_extrude(height = 6, center = false, convexity = 1, scale = [1, 1], $fn = 0, $fa = 12, $fs = 2) {
+					polygon(points = [[6, 6], [34, 6], [34, 34]], paths = undef, convexity = 1);
+				}
+			}
+		}
+		multmatrix([[1, 0, 0, 12], [0, 1, 0, 14], [0, 0, 1, -1], [0, 0, 0, 1]]) {
+			cylinder($fn = 0, $fa = 12, $fs = 2, h = 8, r1 = 3.2, r2 = 3.2, center = false);
+		}
+		multmatrix([[1, 0, 0, 12], [0, 1, 0, 14], [0, 0, 1, 3], [0, 0, 0, 1]]) {
+			cylinder($fn = 0, $fa = 12, $fs = 2, h = 4, r1 = 5.5, r2 = 5.5, center = false);
+		}
+		multmatrix([[1, 0, 0, 48], [0, 1, 0, 14], [0, 0, 1, -1], [0, 0, 0, 1]]) {
+			cylinder($fn = 0, $fa = 12, $fs = 2, h = 8, r1 = 3.2, r2 = 3.2, center = false);
+		}
+		multmatrix([[1, 0, 0, 48], [0, 1, 0, 14], [0, 0, 1, -1], [0, 0, 0, 1]]) {
+			cylinder($fn = 6, $fa = 12, $fs = 2, h = 4, r1 = 6.4, r2 = 6.4, center = false);
+		}
+		multmatrix([[1, 0, 0, 30], [0, 0, -1, 41], [0, 1, 0, 24], [0, 0, 0, 1]]) {
+			cylinder($fn = 0, $fa = 12, $fs = 2, h = 8, r1 = 8, r2 = 8, center = false);
+		}
+	}
+	multmatrix([[1, 0, 0, 30], [0, 0, -1, 40], [0, 1, 0, 24], [0, 0, 0, 1]]) {
+		rotate_extrude(angle = 360, convexity = 2, $fn = 0, $fa = 12, $fs = 2) {
+			multmatrix([[1, 0, 0, 9.5], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) {
+				circle($fn = 0, $fa = 12, $fs = 2, r = 1.5);
+			}
+		}
+	}
+}

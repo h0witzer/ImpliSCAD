@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/isc-csg",
+    "crates/isc-field",
+    "crates/isc-mesh",
+    "crates/isc-render",
+    "crates/isc-wgsl",
+    "crates/isc-gpu",
+    "crates/isc-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+repository = "https://github.com/h0witzer/ImpliSCAD"
+
+[workspace.dependencies]
+isc-csg = { path = "crates/isc-csg" }
+isc-field = { path = "crates/isc-field" }
+isc-mesh = { path = "crates/isc-mesh" }
+isc-render = { path = "crates/isc-render" }
+isc-wgsl = { path = "crates/isc-wgsl" }
+isc-gpu = { path = "crates/isc-gpu" }
+rayon = "1.12.0"
+
+[profile.release]
+debug = 1

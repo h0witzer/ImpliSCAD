@@ -1,0 +1,10 @@
+[package]
+name = "isc-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A picture of the field, ray-cast on the CPU with no mesh: the reference the GPU viewer will be checked against"
+
+[dependencies]
+isc-field.workspace = true
+rayon.workspace = true

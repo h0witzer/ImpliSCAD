@@ -1,0 +1,97 @@
+# ImpliSCAD
+
+OpenSCAD models as exact fields.
+
+OpenSCAD turns every circle into a polygon and every boolean into mesh surgery, so models
+come out faceted and complex ones grind to a halt. ImpliSCAD reads the same models as
+exact signed distance fields instead:
+
+- A `sphere(r = 10)` is the sphere, and a `cylinder` is the cylinder. There is no `$fn`
+  to tune.
+- Booleans are `min` and `max`. They can't fail and never leave a hole.
+- A thousand holes cost about what ten do. Each point reads only the operands near it,
+  through a box tree.
+- Every model compiles to a straight-line GPU kernel. A double-precision CPU reference
+  checks it.
+
+It is built on the field engine of [ImplicitCAM](https://github.com/h0witzer/ImplicitCAM)
+and shares its discipline: exact where it says it is exact, certified where it says it is
+certified, and no holes.
+
+## Status: v0
+
+v0 reads OpenSCAD's evaluated CSG tree (`openscad -o model.csg model.scad`). OpenSCAD runs
+the language (modules, loops, functions, `rotate`, `mirror`, `resize`) and ImpliSCAD takes
+the tree it leaves behind. From that tree it can:
+
+| Command | What it does |
+|---|---|
+| `impliscad info model.csg` | The tree: nodes, whether the field is exact or a bound, bounds |
+| `impliscad mesh model.csg -o model.stl --cell 0.2` | A closed mesh read off the field, at any cell size, with sharp edges kept |
+| `impliscad render model.csg -o model.png` | A picture ray-cast from the field. No mesh is made. |
+| `impliscad field model.csg -o model.field.csg` | The lowered tree as a field file, which OpenSCAD can also open |
+| `impliscad wgsl model.csg` | The model's generated GPU kernel |
+| `impliscad gpu-check model.csg` | The GPU kernel checked against the CPU reference |
+| `impliscad eval model.csg x y z` | The field at one point |
+
+A `.scad` file is run through `openscad` (or `$OPENSCAD`) first, if it is installed.
+
+**Supported in v0:** `cube`, `sphere`, `cylinder` (including cones and frusta),
+`polyhedron`, `circle`, `square`, `polygon` (with holes), `multmatrix`,
+`union`/`group`/`render`/`color`, `difference`, `intersection`, `linear_extrude`
+(no twist or taper) and full `rotate_extrude`. The `%`, `#`, `!` and `*` modifiers are
+honoured.
+
+**`$fn`:** circles are exact. An explicit small `$fn` (3 to 8, set by `--fn-polygon-max`)
+is read as an intended polygon, such as a hex nut's `cylinder($fn = 6)`, and is built the
+way OpenSCAD builds it.
+
+**Not yet:** `hull`, `minkowski`, `offset`, `projection`, `text`, `import`, `surface`,
+twisted or tapered extrusions, and partial revolves. Each one stops with an error naming
+what is missing and where it is planned ([docs/ROADMAP.md](docs/ROADMAP.md)).
+
+Measured on a laptop (AMD Radeon iGPU, Vulkan) with a 200 x 125 x 5 mm plate less 1,000
+holes (`tests/fixtures/holes-1000.csg`):
+
+| | |
+|---|---|
+| CPU field, one thread | 0.063 us a point |
+| GPU kernel vs the CPU reference, 1M points | max error 1.1e-5 mm, 0 sign errors |
+| Mesh at 0.2 mm cells | 4.9M triangles, 0 open edges, volume within 0.06 % of exact, 41 s |
+| Picture, 1000 x 750 | 0.1 s |
+
+## Building
+
+Stable Rust.
+
+```sh
+cargo test --workspace --release
+cargo run --release -p isc-cli -- info tests/fixtures/bracket.csg
+cargo run --release -p isc-cli -- render tests/fixtures/bracket.csg -o bracket.png
+```
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `crates/isc-csg` | The reader for OpenSCAD's `.csg` tree, and its writer |
+| `crates/isc-field` | The field tree: exact primitives, transforms, booleans, box trees. This is the CPU reference. |
+| `crates/isc-wgsl` | The tree as straight-line WGSL |
+| `crates/isc-gpu` | The kernel on the GPU, checked against the reference |
+| `crates/isc-mesh` | Mesh export by sparse dual contouring |
+| `crates/isc-render` | The reference picture, ray-cast on the CPU |
+| `crates/isc-cli` | The `impliscad` command |
+| `tests/fixtures` | Models in OpenSCAD's `.csg` form |
+| `docs/ROADMAP.md` | Decisions, milestones and the language plan |
+
+## License
+
+Copyright 2026 Derek Van Allen.
+
+ImpliSCAD is free software under the GNU Affero General Public License, version 3 only
+(`AGPL-3.0-only`); see [LICENSE](LICENSE). Using it in a closed-source product or service
+needs a separate commercial license from the copyright holder. Contributions are accepted
+under the [Contributor License Agreement](CLA.md).
+
+ImpliSCAD is not affiliated with the OpenSCAD project. It reads OpenSCAD's output format and
+contains no OpenSCAD code; see "Porting from OpenSCAD" in the roadmap.

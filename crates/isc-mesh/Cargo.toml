@@ -1,0 +1,10 @@
+[package]
+name = "isc-mesh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Export meshes from the exact field: sparse dual contouring with exact crossings and normals, sharp edges kept, closed by construction"
+
+[dependencies]
+isc-field.workspace = true
+rayon.workspace = true

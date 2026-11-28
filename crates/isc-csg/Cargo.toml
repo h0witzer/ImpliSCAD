@@ -1,0 +1,8 @@
+[package]
+name = "isc-csg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A reader for OpenSCAD's evaluated CSG tree (the .csg export): calls, arguments and children, no geometry"
+
+[dependencies]

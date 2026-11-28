@@ -1,0 +1,13 @@
+[package]
+name = "isc-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runs a model's generated WGSL kernel on the GPU and checks it against the double-precision reference"
+
+[dependencies]
+bytemuck = "1.25.2"
+isc-field.workspace = true
+isc-wgsl.workspace = true
+pollster = "1.0.1"
+wgpu = "30.0.1"
