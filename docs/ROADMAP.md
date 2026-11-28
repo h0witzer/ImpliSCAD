@@ -129,10 +129,14 @@ contouring, a reference picture, and the CLI.
   winding number kept for open ones. Polyhedra stay input data only: library code that
   builds shapes as point lists is to be replaced by native modules (the language plan), not
   served by better polyhedra.
-- The mesher's grid now starts half a cell off the model's box, so its nodes miss faces a
-  whole number of cells from the corner. That changes no semantics (zeros are decided
-  correctly either way); it keeps edge crossings off model edges, where a normal blended
-  from two faces nudged vertices by about 3e-7 mm.
+- **The mesher on faces that land on grid nodes** (an OpenSCAD model's round-number sizes
+  make that the usual case). A grid node exactly on the surface is its edge's crossing, and
+  a crossing exactly on the surface takes the surface's own normals from the zero rule's
+  structure (`Solid::surface_normals`: every face's at an edge or corner) instead of a
+  finite difference, which blends faces across an edge. A box meshed on a grid through its
+  faces, edges and corners comes out with every vertex within 1e-12 mm of its surface. A
+  half-cell grid offset was tried first and removed: it dodged the alignment instead of
+  handling it.
 
 ### v1: OpenSCAD's remaining operations, and the viewer
 

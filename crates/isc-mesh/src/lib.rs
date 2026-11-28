@@ -76,12 +76,10 @@ pub fn mesh(s: &Solid, cell: f64) -> Result<(Mesh, Report), String> {
     if cells_total > 1e13 {
         return Err(format!("{} x {} x {} cells is more than the descent is built for; use a larger cell", dims[0], dims[1], dims[2]));
     }
-    // The grid starts two and a half cells below the box, so its nodes sit half a cell off
-    // every face at a whole number of cells from the box's corner (most of an OpenSCAD
-    // model). Nodes on a face are decided correctly either way (the zero rule), but an
-    // edge crossing that lands exactly on a model edge takes a normal blended from both
-    // faces there, which nudges the vertex placed from it.
-    let g = Grid { s, lo: bb.min - V3::new(2.5, 2.5, 2.5) * cell, h: cell };
+    // The grid starts two cells below the box. Its nodes often land exactly on a model's
+    // faces (an OpenSCAD model's sizes are round numbers); that is decided by the zero rule
+    // and placed from the surface's own normals (`vertex`), so no offset is needed.
+    let g = Grid { s, lo: bb.min - V3::new(2.0, 2.0, 2.0) * cell, h: cell };
 
     // 1. The descent, level by level, in parallel within each level.
     let mut side = 1i64;
@@ -186,25 +184,47 @@ fn vertex(g: &Grid, c: Ix, side: &dyn Fn(Ix) -> bool) -> Option<V3> {
     if corner.iter().all(|&v| v) || corner.iter().all(|&v| !v) {
         return None;
     }
+    // Each crossing, and the planes through it the vertex should meet.
     let mut pts = Vec::new();
-    let mut normals = Vec::new();
+    let mut planes: Vec<(V3, V3)> = Vec::new();
     for &(a, b) in &EDGES {
         if corner[a] == corner[b] {
             continue;
         }
-        let (mut pa, mut pb) = (g.at(add(c, CORNERS[a])), g.at(add(c, CORNERS[b])));
-        let ina = corner[a];
-        for _ in 0..40 {
-            let mid = (pa + pb) * 0.5;
-            if g.s.inside(mid) == ina {
-                pa = mid;
-            } else {
-                pb = mid;
+        let (pa0, pb0) = (g.at(add(c, CORNERS[a])), g.at(add(c, CORNERS[b])));
+        let (pin, pout) = if corner[a] { (pa0, pb0) } else { (pb0, pa0) };
+        // An inside node exactly on the surface is the crossing itself.
+        let p = if g.s.sd(pin) == 0.0 {
+            pin
+        } else {
+            let (mut lo, mut hi) = (pin, pout);
+            let mut on = None;
+            for _ in 0..40 {
+                let mid = (lo + hi) * 0.5;
+                let (v, inside) = g.s.side(mid);
+                if inside {
+                    if v == 0.0 {
+                        on = Some(mid);
+                        break;
+                    }
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            on.unwrap_or((lo + hi) * 0.5)
+        };
+        pts.push(p);
+        // Exactly on the surface, the surface's own normals: every face's at an edge or a
+        // corner, where a difference across it would blend them. Elsewhere, the gradient.
+        let exact = g.s.surface_normals(p);
+        if exact.is_empty() {
+            planes.push((p, g.s.normal(p, g.h * 1e-4)));
+        } else {
+            for n in exact {
+                planes.push((p, n));
             }
         }
-        let p = (pa + pb) * 0.5;
-        pts.push(p);
-        normals.push(g.s.normal(p, g.h * 1e-4));
     }
     let mass = pts.iter().fold(V3::ZERO, |a, &p| a + p) * (1.0 / pts.len() as f64);
     // Minimize sum (n . (x - p))^2 + lambda |x - x_k|^2, re-centered on the last answer
@@ -215,7 +235,7 @@ fn vertex(g: &Grid, c: Ix, side: &dyn Fn(Ix) -> bool) -> Option<V3> {
     for _ in 0..8 {
         let mut a = [[0.0; 3]; 3];
         let mut b = [0.0; 3];
-        for (p, n) in pts.iter().zip(&normals) {
+        for (p, n) in &planes {
             let nv = [n.x, n.y, n.z];
             let d = n.dot(*p);
             for i in 0..3 {
@@ -327,42 +347,59 @@ mod tests {
         assert!((m.volume() - exact).abs() / exact < 2e-3, "{} vs {exact}", m.volume());
     }
 
-    /// Faces two parts share must not come out as surface. The models put those faces a
-    /// whole number of half cells from the grid's start, so grid nodes land exactly on
-    /// them and the zero rule decides them.
+    /// Faces two parts share must not come out as surface. The grid starts a whole number
+    /// of cells from these faces, so its nodes land exactly on them and the zero rule
+    /// decides them.
     #[test]
     fn shared_faces_leave_no_sheets() {
         let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        // Two blocks face to face at x = 10.25: one 20 x 10 x 10 block.
-        let touching = solid("union() { cube(size = [10.25, 10, 10]); multmatrix([[1, 0, 0, 10.25], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = [9.75, 10, 10]); }");
-        // A step: a low block (top at 5.25) beside a tall one, with a hole through the low
-        // block cut flush with its top.
-        let flush = solid("difference() { union() { cube(size = [10, 10, 5.25]); multmatrix([[1, 0, 0, 10], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = [5, 10, 10]); } multmatrix([[1, 0, 0, 3], [0, 1, 0, 3], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = [4, 4, 5.25]); }");
+        // Two blocks face to face at x = 10: one 20 x 10 x 10 block.
+        let touching = solid("union() { cube(size = 10); multmatrix([[1, 0, 0, 10], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = 10); }");
+        // A step: a low block (top at 5) beside a tall one, with a square hole through the
+        // low block cut flush with its top and bottom.
+        let flush = solid("difference() { union() { cube(size = [10, 10, 5]); multmatrix([[1, 0, 0, 10], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = [5, 10, 10]); } multmatrix([[1, 0, 0, 3], [0, 1, 0, 3], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = [4, 4, 5]); }");
         // Two blocks face to face, intersected: nothing.
-        let meeting = solid("intersection() { cube(size = [10.25, 10, 10]); multmatrix([[1, 0, 0, 10.25], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = [9.75, 10, 10]); }");
-        assert!(touching.inside(V3::new(10.25, 5.0, 5.0)) && !flush.inside(V3::new(5.0, 5.0, 5.25)));
+        let meeting = solid("intersection() { cube(size = 10); multmatrix([[1, 0, 0, 10], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = 10); }");
+        assert!(touching.inside(V3::new(10.0, 5.0, 5.0)) && !flush.inside(V3::new(5.0, 5.0, 5.0)));
         for cell in [0.5, 0.25] {
             let (m, _) = mesh(&touching, cell).unwrap();
             assert_eq!(m.open_edges(), 0);
-            assert!((m.volume() - 2000.0).abs() < 1e-6, "touching at {cell}: {}", m.volume());
+            assert!((m.volume() - 2000.0).abs() < 1e-9, "touching at {cell}: {}", m.volume());
             let sheet = m.triangles.iter().filter(|t| t.iter().all(|&i| {
                 let v = m.vertices[i as usize];
-                near(v.x, 10.25) && v.y > 0.5 && v.y < 9.5 && v.z > 0.5 && v.z < 9.5
+                near(v.x, 10.0) && v.y > 0.5 && v.y < 9.5 && v.z > 0.5 && v.z < 9.5
             })).count();
             assert_eq!(sheet, 0, "touching at {cell}: a sheet of {sheet} triangles at the shared face");
 
             let (m, _) = mesh(&flush, cell).unwrap();
             assert_eq!(m.open_edges(), 0);
-            let volume = 10.0 * 10.0 * 5.25 + 5.0 * 10.0 * 10.0 - 16.0 * 5.25;
-            assert!((m.volume() - volume).abs() < 1e-6, "flush at {cell}: {} vs {volume}", m.volume());
+            let volume = 10.0 * 10.0 * 5.0 + 5.0 * 10.0 * 10.0 - 16.0 * 5.0;
+            assert!((m.volume() - volume).abs() < 1e-9, "flush at {cell}: {} vs {volume}", m.volume());
             let skin = m.triangles.iter().filter(|t| t.iter().all(|&i| {
                 let v = m.vertices[i as usize];
-                near(v.z, 5.25) && (v.x - 5.0).abs() < 1.5 && (v.y - 5.0).abs() < 1.5
+                (near(v.z, 5.0) || near(v.z, 0.0)) && (v.x - 5.0).abs() < 1.5 && (v.y - 5.0).abs() < 1.5
             })).count();
             assert_eq!(skin, 0, "flush at {cell}: a skin of {skin} triangles over the hole");
 
             let (m, _) = mesh(&meeting, cell).unwrap();
             assert_eq!(m.triangles.len(), 0, "meeting at {cell}: {} triangles", m.triangles.len());
+        }
+    }
+
+    /// With the grid's nodes on every face, edge and corner of a box, every vertex lies on
+    /// its surface and the corners come out exactly.
+    #[test]
+    fn grid_on_the_faces_is_exact() {
+        let s = solid("cube(size = [10, 7, 3]);");
+        for cell in [0.5, 0.25, 1.0] {
+            let (m, _) = mesh(&s, cell).unwrap();
+            assert_eq!(m.open_edges(), 0);
+            let worst = m.vertices.iter().map(|&v| s.sd(v).abs()).fold(0.0, f64::max);
+            assert!(worst <= 1e-12, "at {cell}: a vertex {worst} off the surface");
+            let b = m.bounds();
+            // The corners to rounding in the vertex solve (one unit in the last place).
+            assert!((b.min - V3::ZERO).len() <= 1e-12 && (b.max - V3::new(10.0, 7.0, 3.0)).len() <= 1e-12, "at {cell}: {b:?}");
+            assert!((m.volume() - 210.0).abs() < 1e-9, "at {cell}: {}", m.volume());
         }
     }
 

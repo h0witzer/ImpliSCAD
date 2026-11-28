@@ -115,6 +115,36 @@ impl<T> Union<T, Aabb> {
     }
 }
 
+impl<T> Union<T, Aabb> {
+    /// The operands whose own boxes hold or touch p (box distance <= 0): the only ones whose
+    /// term can be at or below zero there. Found through the box tree.
+    pub fn touching(&self, p: V3) -> Vec<usize> {
+        if self.tree.is_empty() {
+            return (0..self.kids.len()).filter(|&k| self.boxes[k].sd(p) <= 0.0).collect();
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![0u32];
+        while let Some(i) = stack.pop() {
+            let n = self.tree[i as usize];
+            if n.bb.sd(p) > 0.0 {
+                continue;
+            }
+            if n.count > 0 {
+                for &k in &self.order[n.start as usize..(n.start + n.count) as usize] {
+                    if self.boxes[k as usize].sd(p) <= 0.0 {
+                        out.push(k as usize);
+                    }
+                }
+            } else {
+                stack.push(i + 1);
+                stack.push(n.right);
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+}
+
 fn build(tree: &mut Vec<Node>, order: &mut [u32], start: usize, end: usize, boxes: &[Aabb]) -> u32 {
     let me = tree.len() as u32;
     let bb = order[start..end].iter().fold(Aabb::EMPTY, |b, &k| b.union(boxes[k as usize]));

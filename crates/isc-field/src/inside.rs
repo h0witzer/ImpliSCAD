@@ -108,10 +108,12 @@ impl Solid {
             }
             Solid::Transform(t) => t.child.local(t.to_child.apply(p)).pull3(&t.to_child),
             Solid::Union(u) => {
+                // The union reads zero here, so only terms at zero tie, and a term is never
+                // below its operand's box: only operands whose boxes hold or touch p count.
                 let terms: Vec<(f64, Box<dyn Fn() -> Local + '_>)> = u
-                    .kids
-                    .iter()
-                    .zip(&u.boxes)
+                    .touching(p)
+                    .into_iter()
+                    .map(|i| (&u.kids[i], &u.boxes[i]))
                     .map(|(k, b)| {
                         let (kv, bv) = (k.sd(p), b.sd(p));
                         let f: Box<dyn Fn() -> Local + '_> = Box::new(move || lmax(vec![(kv, &|| k.local(p)), (bv, &|| aabb_local(b, p))]));
@@ -132,16 +134,47 @@ impl Solid {
         }
     }
 
+    /// The outward unit normals of the surface at a point where the field is exactly zero:
+    /// one on a smooth face, every face's at an edge or corner, read from the same surface
+    /// structure the zero rule reads. Empty where the point is not on the surface or no
+    /// structure is known there.
+    pub fn surface_normals(&self, p: V3) -> Vec<V3> {
+        if self.sd(p) != 0.0 {
+            return Vec::new();
+        }
+        let l = self.local(p);
+        // The negative cone's conjunctions list outward normals g (g . d < 0 leads in); the
+        // positive cone's list them reversed.
+        let mut gs: Vec<V3> = l.n.0.iter().flatten().copied().collect();
+        if gs.is_empty() {
+            gs = l.p.0.iter().flatten().map(|&g| -g).collect();
+        }
+        let mut out: Vec<V3> = Vec::new();
+        for g in gs {
+            let u = g.unit();
+            if u.len() > 0.0 && !out.contains(&u) {
+                out.push(u);
+            }
+        }
+        out
+    }
+
     /// Whether p is in the solid: the field's sign, and at an exact zero, whether some
     /// direction from p leads into material (zero.rs). Cracks between parts placed face
     /// to face are inside, skins left by flush cuts are outside, and the surface itself
     /// belongs to the solid.
     pub fn inside(&self, p: V3) -> bool {
+        self.side(p).1
+    }
+
+    /// The field at p and whether p is in the solid, for callers that need both: one
+    /// evaluation, and the zero rule only at an exact zero.
+    pub fn side(&self, p: V3) -> (f64, bool) {
         let v = self.sd(p);
         if v != 0.0 {
-            return v < 0.0;
+            return (v, v < 0.0);
         }
-        !self.local(p).n.is_empty()
+        (v, !self.local(p).n.is_empty())
     }
 }
 
