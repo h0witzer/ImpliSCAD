@@ -161,19 +161,16 @@ Still to do for M1:
   bricks (234,810 against 59,368 on the plate zoomed 6x) and drew no faster. Leaving out
   the bricks the view cannot see saved 0 to 17 % of bricks but made orbiting bake again past
   a few degrees of turn, where orbiting baked nothing before. Neither was kept. Bake time is
-  the kernel reading every operand at every node (next item).
+  the kernel reading every operand at every node (M2).
 - **Frame time, measured** (`view --shot --bench`, stages switched off with
   ISC_CASTER_FLAGS): 7.5 to 17 ms a frame at 900 x 600 to 1200 x 800 on an AMD integrated
   GPU, 30 ms on the 1,000-hole plate zoomed 6x. There, the in-cell solve is about 40 % of the
   frame and smooth lighting nearly nothing; each level alone draws in 10 to 12 ms but four
   together in 30, so the stitching between levels is worth a look. The window's stutter is
   not frame time: it is the window's thread replacing buffers and copying tens of megabytes
-  when levels arrive (staging uploads off that thread, as icam-sim does, is the fix).
-- **Per-brick operand lists** (Keeter's per-tile pruning): the kernel evaluates every union
-  operand at every node, so the 1,000-hole plate reads slower on the GPU than the CPU.
-- **Kept box decisions and scrolling**: the cache keeps bricks across placements, but
-  decides a placed level's boxes anew; icam-sim keeps box decisions too and scrolls a level
-  by the side it gained.
+  when levels arrive. With the baker moved to keep levels (2026-11-27) the plate drives
+  smoothly but sharpens slowly: the bake, M2.
+- **Kept box decisions and scrolling**: now part of M2 (incremental bakes).
 - **Local frames on the GPU**: the kernel reads in model coordinates; fine levels far from
   the origin want a frame per brick, as ImplicitCAM's kernels use.
 - **The thin-feature floor**: icam-sim refines features thinner than a cell; for CAD input it
@@ -181,6 +178,74 @@ Still to do for M1:
 - **Picking and a panel**: the point under the mouse (the caster's `fs_hit` is there), and
   the model's notes and errors in the window.
 - **Moving back**: once proven here, ImplicitCAM's part cache becomes one `FieldSource`.
+
+### M2: the bake (design, 2026-11-27)
+
+The viewer draws smoothly but sharpens slowly. The 1,000-hole plate zoomed 6x bakes
+59,368 bricks (51M nodes) in 5.4 s: 3.6 s of it in the GPU kernel call (about two thirds
+evaluating every hole at every node, the rest moving points up and values back), 0.9 s
+re-reading near-zero values in double precision, 0.8 s making the point list on the CPU,
+0.3 s packing. Box decisions take 0.01 s. Zoomed 20x: 103M nodes in 9.5 s.
+
+M2 rebuilds the bake from the best measured implementations, each credited below. The
+goal is sharpening within a few frames and no frame waiting on a bake.
+
+**What is taken, and from where.**
+
+| Source | Taken | Not taken |
+|---|---|---|
+| Mike Turitzin's SDF game engine (YouTube, il-TXbn5iMA) | A scene as data (edits: a shape, a transform, an operation); a box tree over the edits shared by CPU and GPU, used both to find the edits a brick needs and to find the bricks an edit invalidates; all evaluation for drawing on the GPU, written straight into the atlas; clipmaps (already here); regenerating only changed bricks each frame; a depth buffer out, so meshes can be drawn with it | Smooth blends (not OpenSCAD), and the culling he calls "not technically mathematically correct": ours is exact (below). One-byte values: kept at 16 bits while the caster solves the exact in-cell hit |
+| Aaron Pribadi's Prospero renderer (2025; fastest CPU entry, 0.29 ms at 1024 x 1024 on an M1 Air) | Whole shapes as single instructions (his `OP_LINE`, `OP_ELLIPSE`, recognized offline from arithmetic); the implicit test pushed down through min and max (`min(x, y) <= t` becomes `x <= t \| y <= t`); one forward pass bounding every instruction over all children of a region at once (his 4 x 4 tiles in 16 SIMD lanes), recording per child whether each instruction is settled and a `link` that skips a settled and/or; a backward pass per child that walks only live instructions, so its cost follows the short tape | Offline, untimed preprocessing: ours runs at every reload and is timed. Signs only: we need values within the clamp, not just signs (below) |
+| Keeter's MPR (2020) and Fidget (2025) | A generic interpreter over tapes instead of compiled per-model code; simplify as regions subdivide, so the deep tapes are tiny ("200x smaller" at the pixels); interval bounds | Interval arithmetic: our fields are 1-Lipschitz, so a value at a box's center plus or minus its half diagonal bounds every instruction at once (Keeter's "gradients are the new intervals", which our box decisions already use) |
+| Janos Meny's renderer (2 ms) | Leaves evaluated as a batch over a fixed tile; interval work batched for instruction-level parallelism | |
+| CF Bolz-Tereick's entry | "Demanded information": compute each value only as precisely as the answer needs | |
+| Kevin Wang's CUDA entry; our WGSL generator | | Per-model compiled code. Fastest raw (0.5 ms at 4096 x 4096 on an RTX 4090) but about 2 s to compile, which Keeter calls less suitable for interactive work. Our generator turned the plate's union into a 1,000-case switch on 2026-11-27 and the bake stalled past 10 minutes (cause not confirmed; the half-built code is set aside) |
+
+**The demanded window, and why pruning changes no stored value.** The cache stores each
+node's value clamped to [-c, c] (c a cell's diagonal). That is all the information it
+demands, so the tape for a region may change any value that lies beyond the window, as long
+as it stays beyond it on the same side. min, max and negation are monotone and a transform
+divides by a positive norm, so a subtree whose bound lies wholly at or above c over a region
+can be replaced by a constant above c (and below -c likewise), a min whose one side is
+wholly below the other keeps that side, and a union term `max(operand, distance to its
+box)` whose box lies farther than c from the region drops out. Each rule leaves every value
+inside the window exactly as it was. This is Pribadi's push-down of `<= 0` with a window
+for the threshold, and Bolz-Tereick's demanded information with the clamp as the demand.
+Nodes the GPU reads within single precision of zero are still read again in double
+precision on the full model, exact zeros by the zero rule (M0).
+
+**Steps, each with its measurement.**
+
+1. **The tape** (a new crate). The field tree flattened into instructions: primitives
+   (sphere, cuboid, frustum, extrude and revolve of a 2D shape, polyhedron, box) each with
+   its transform folded in (min, max and negation commute with a positive scale, so every
+   transform moves down to the leaves as one affine map and one divisor), and min, max and
+   neg over them. Parameters are data; 2D shapes and meshes are tables the instruction
+   points into. A CPU interpreter in f64 and f32. Measure: values equal to `Solid::sd`
+   on the test models and the fixtures; the time to build the plate's tape.
+2. **Specialize while subdividing.** The coarse-to-fine box split the cache already does,
+   carrying a tape per box. Each split runs one forward pass over the parent's tape for all
+   eight children (or 64, as Pribadi's 16) and one sparse backward pass per child, by the
+   window rules. A root settled beyond the window is an air or solid box, so the box
+   decisions become this pass. On the CPU with rayon first: there are thousands of boxes,
+   not millions, and the tapes shrink fast; it moves to the GPU, MPR style, if the
+   measurement says it dominates. Measure: tape length per level on the plate and bracket;
+   every brick's tape gives the full tape's clamped value at every node (test).
+3. **Bricks on the GPU, written in place.** One fixed WGSL interpreter (no per-model
+   compile): a workgroup per brick, its threads over the nodes, all reading the brick's
+   tape in step. It runs on the renderer's device and writes straight into the atlas; slots
+   come from a free list. Only the near-zero nodes come back, as a short list, and their
+   double-precision values go up again. Measure: the plate zoomed 6x and 20x against 5.4 s
+   and 9.5 s; `view --check` still 0 rays through material and 0 stopping on nothing.
+4. **Incremental, on a budget.** Bricks are kept on the GPU by level and grid position. A
+   level that moves bakes only the bricks it gains (scrolling). A reloaded model is compared
+   with the last by its instructions; the boxes of the changed ones, grown by the clamp,
+   are the bricks to bake again (the engine's edit invalidation). Each frame spends at most
+   a fixed slice of GPU time baking, nearest the target and coarse before fine, and draws
+   with what is there. Measure: the longest frame while sharpening (target: none over
+   33 ms) and the time from a zoom to full detail.
+5. **Later, measured first:** a 3D texture atlas so the march samples in hardware with the
+   exact in-cell solve only in the last cell; a depth buffer out.
 
 ### v1: OpenSCAD's remaining operations, and the viewer
 
@@ -201,10 +266,7 @@ Still to do for M1:
 - **`import()`**: STL, OBJ and 3MF as polyhedra with a box tree over their triangles, and
   STEP through ImplicitCAM's exact evaluator (`solid3::Exact`). No other implicit tool can
   import STEP exactly.
-- **The viewer**: M1 above, and its remaining items. The bake should prune per brick the
-  way Keeter's massively parallel rendering prunes per tile: each brick's kernel gets only
-  the operands whose 1-Lipschitz bound says they can matter there (icam-sim's stock cache
-  already bakes each brick from its own list of moves).
+- **The viewer**: M1's remaining items and M2.
 - **3MF export** next to STL.
 
 ### v2: the language
