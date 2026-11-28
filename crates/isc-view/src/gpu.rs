@@ -77,6 +77,9 @@ struct ViewU {
     light: [f32; 4],
     base: [f32; 4],
     flags: [u32; 4],
+    /// The model frame's origin in world coordinates (xyz), and 1 in w where the caster has
+    /// the bricks' tapes to trace on the exact field (`attach`).
+    origin: [f32; 4],
 }
 
 #[repr(C)]
@@ -131,6 +134,9 @@ pub struct Renderer {
     levels: wgpu::Buffer,
     map: wgpu::Buffer,
     atlas: wgpu::Buffer,
+    /// The model's shapes, their tables, and each slot's tape (a store's; empty before).
+    field: [wgpu::Buffer; 3],
+    exact: bool,
     bind: wgpu::BindGroup,
     /// The model's frame: coordinates on the GPU are from here.
     pub origin: V3,
@@ -158,10 +164,11 @@ impl Renderer {
         let storage = wgpu::BufferBindingType::Storage { read_only: true };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("caster"),
-            entries: &[slot(0, wgpu::BufferBindingType::Uniform), slot(1, wgpu::BufferBindingType::Uniform), slot(2, storage), slot(3, storage)],
+            entries: &[slot(0, wgpu::BufferBindingType::Uniform), slot(1, wgpu::BufferBindingType::Uniform), slot(2, storage), slot(3, storage), slot(4, storage), slot(5, storage), slot(6, storage)],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("caster"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("caster"), source: wgpu::ShaderSource::Wgsl(include_str!("caster.wgsl").into()) });
+        let code = format!("{}\n{}", crate::bake::FIELD_WGSL, include_str!("caster.wgsl"));
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("caster"), source: wgpu::ShaderSource::Wgsl(code.into()) });
         let make = |format: wgpu::TextureFormat, entry: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("caster"),
@@ -187,32 +194,41 @@ impl Renderer {
         let levels = uniform("levels", std::mem::size_of::<LevelsU>());
         let empty = |label: &str| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let (map, atlas) = (empty("brick map"), empty("brick atlas"));
-        let bind = Self::bind(&device, &layout, [&view, &levels, &map, &atlas]);
+        // Until a store's are attached: big enough for one record each (a shape is 128 bytes).
+        let sized = |label: &str| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 256, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        let field = [sized("shapes"), sized("tables"), sized("tapes")];
+        let bind = Self::bind(&device, &layout, [&view, &levels, &map, &atlas, &field[0], &field[1], &field[2]]);
         queue.write_buffer(&levels, 0, bytemuck::bytes_of(&LevelsU::zeroed()));
-        Renderer { device, queue, layout, pipeline, pick, view, levels, map, atlas, bind, origin: V3::ZERO, budget, flags: None }
+        Renderer { device, queue, layout, pipeline, pick, view, levels, map, atlas, field, exact: false, bind, origin: V3::ZERO, budget, flags: None }
     }
 
-    fn bind(dev: &wgpu::Device, layout: &wgpu::BindGroupLayout, b: [&wgpu::Buffer; 4]) -> wgpu::BindGroup {
-        dev.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("caster"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: b[0].as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: b[1].as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: b[2].as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: b[3].as_entire_binding() },
-            ],
-        })
+    fn bind(dev: &wgpu::Device, layout: &wgpu::BindGroupLayout, b: [&wgpu::Buffer; 7]) -> wgpu::BindGroup {
+        let entries: Vec<wgpu::BindGroupEntry> = b.iter().enumerate().map(|(i, buf)| wgpu::BindGroupEntry { binding: i as u32, resource: buf.as_entire_binding() }).collect();
+        dev.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("caster"), layout, entries: &entries })
     }
 
-    /// Draws from a store's buffers (`store::Store`) from now on: its map and its atlas, in
-    /// the frame of `origin`. Nothing is drawn until the first `apply`.
-    pub fn attach(&mut self, map: &wgpu::Buffer, atlas: &wgpu::Buffer, origin: V3) {
+    fn rebind(&mut self) {
+        self.bind = Self::bind(&self.device, &self.layout, [&self.view, &self.levels, &self.map, &self.atlas, &self.field[0], &self.field[1], &self.field[2]]);
+    }
+
+    /// Draws from a store's buffers (`store::Store`) from now on: its map, its atlas, and
+    /// the model's shapes and each slot's tape (to trace the exact field on), in the
+    /// frame of `origin`. Nothing is drawn until the first `apply`.
+    pub fn attach(&mut self, map: &wgpu::Buffer, atlas: &wgpu::Buffer, field: [&wgpu::Buffer; 3], origin: V3) {
         self.origin = origin;
         self.map = map.clone();
         self.atlas = atlas.clone();
-        self.bind = Self::bind(&self.device, &self.layout, [&self.view, &self.levels, &self.map, &self.atlas]);
+        self.field = field.map(|b| b.clone());
+        self.exact = true;
+        self.rebind();
         self.queue.write_buffer(&self.levels, 0, bytemuck::bytes_of(&LevelsU::zeroed()));
+    }
+
+    /// The model's shapes changed (a reload kept the store): draws with these.
+    pub fn reshape(&mut self, shapes: &wgpu::Buffer, tables: &wgpu::Buffer) {
+        self.field[0] = shapes.clone();
+        self.field[1] = tables.clone();
+        self.rebind();
     }
 
     /// Writes a store's publish: the maps that changed, then the levels (finest first).
@@ -279,7 +295,7 @@ impl Renderer {
             if let Some(a) = a {
                 self.atlas = a;
             }
-            self.bind = Self::bind(&self.device, &self.layout, [&self.view, &self.levels, &self.map, &self.atlas]);
+            self.rebind();
         }
         if !maps.is_empty() {
             self.queue.write_buffer(&self.map, 0, bytemuck::cast_slice(&maps));
@@ -302,9 +318,11 @@ impl Renderer {
             up: f4(up * t, 0.0),
             fwd: f4(fwd, 0.0),
             eye: f4(cam.eye() - self.origin, 0.0),
-            light: f4(light, 0.0),
+            // w: a pixel's width over distance.
+            light: f4(light, 2.0 * t / h.max(1) as f64),
             base: [0.56, 0.64, 0.74, 1.0],
             flags: [self.flags.unwrap_or_else(|| std::env::var("ISC_CASTER_FLAGS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)), 0, 0, 0],
+            origin: f4(self.origin, if self.exact { 1.0 } else { 0.0 }),
         };
         self.queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&v));
     }
@@ -421,9 +439,10 @@ impl Renderer {
             up: f4(up * 1e-7, 0.0),
             fwd: f4(d, 0.0),
             eye: f4(cam.eye() - self.origin, 0.0),
-            light: [0.0, 0.0, 1.0, 0.0],
+            light: [0.0, 0.0, 1.0, (2.0 * (cam.fov.to_radians() / 2.0).tan() / h.max(1) as f64) as f32],
             base: [0.0; 4],
             flags: [0; 4],
+            origin: f4(self.origin, if self.exact { 1.0 } else { 0.0 }),
         };
         self.queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&v));
         let raw = self.offscreen(1, 1, wgpu::TextureFormat::Rgba32Float, 16, &self.pick);

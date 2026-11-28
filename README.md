@@ -108,8 +108,11 @@ those, single offscreen shots counting the target's setup and the read back, 5 t
 too high). `--bench-flags 0,8,16` times stage switches in turn in one run (caster.wgsl,
 `View.flags`).
 
-The cache rounds sharp edges by a fraction of a cell (convex edges in, concave edges out),
-as ImplicitCAM's measured for its stock; no ray passes through the model.
+The caster draws from the cache alone. The cache rounds a convex edge in by a fraction of
+a cell (about 0.3 of one at a right angle), so rims show a soft bevel about a cell wide,
+and a ray that just clips a rim can pass it (605 of 960,000 rays on the plate looking down
+into its holes at 25x). The bake measures each cell's error against the exact field so that
+bricks around edges can be baked finer (docs/ROADMAP.md, M2).
 
 ## Building
 

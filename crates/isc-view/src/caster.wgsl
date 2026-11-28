@@ -30,6 +30,7 @@ struct View {
     up: vec4<f32>,
     fwd: vec4<f32>,
     eye: vec4<f32>,
+    // xyz the light's direction; w a pixel's width over distance.
     light: vec4<f32>,
     // The model's color (xyz).
     base: vec4<f32>,
@@ -37,9 +38,17 @@ struct View {
     // 1 flat light (no smooth normal), 2 no hit search, 4 no in-cell solve, 8 the coarsest
     // level alone, 16 the finest level alone, 32 a picture of the work each ray does (red
     // bricks stepped, green level pieces, blue cells marched), 256 each pixel colored by the
-    // level that drew it.
+    // level that drew it, 2048 each hit colored by its brick's cache error as the bake
+    // measured it (green none; yellow 4, orange 16, red 63 64ths of a cell or more).
     flags: vec4<u32>,
+    // The model frame's origin in world coordinates (xyz); w 1 where the bricks' tapes are
+    // bound (6: `tape`; entry [slot] says where a slot's tape is and how long; unread here
+    // now).
+    origin: vec4<f32>,
 };
+
+// The registers a tape may use (field.wgsl; bake.rs `REGS`).
+const REGS: u32 = 16u;
 
 const MAX_LEVELS: u32 = 16u;
 
@@ -61,6 +70,7 @@ struct Levels {
 @group(0) @binding(1) var<uniform> L: Levels;
 @group(0) @binding(2) var<storage, read> bricks: array<u32>;
 @group(0) @binding(3) var<storage, read> atlas: array<u32>;
+// (4, 5 and 6 in field.wgsl: the model's shapes, their tables, and each slot's tape.)
 
 const AIR: u32 = 0xffffffffu;
 const SOLID: u32 = 0xfffffffeu;
@@ -69,8 +79,14 @@ const SOLID: u32 = 0xfffffffeu;
 const ABSENT: u32 = 0xfffffffdu;
 // Set on a slot whose nodes are all above zero (no hit in it): crossed as air.
 const POSITIVE: u32 = 0x40000000u;
+// A map entry below SKIP: the slot in its low bits, POSITIVE, and in bits 24..29 how far the
+// brick's cached field strays from the exact one, in 64ths of a cell (63: that or more;
+// bake.wgsl measures it).
+const SLOT_MASK: u32 = 0x00ffffffu;
 const SKIP: u32 = 0xffff0000u;
-const WORDS: u32 = 365u;
+// Words to a slot, and to its values; each cell's error class follows (cache.rs `WORDS`).
+const WORDS: u32 = 429u;
+const VALUE_WORDS: u32 = 365u;
 const BIG: f32 = 1e30;
 // Cells between FACET_PX and SMOOTH_PX pixels on screen are lit by the smooth normal
 // (`lit_normal`); under half FACET_PX and past twice SMOOTH_PX by their own gradient, and
@@ -104,7 +120,7 @@ fn vs(@builtin(vertex_index) i: u32) -> VOut {
 }
 
 fn value(slot: u32, n: u32) -> f32 {
-    let pair = unpack2x16snorm(atlas[(slot & ~POSITIVE) * WORDS + n / 2u]);
+    let pair = unpack2x16snorm(atlas[(slot & SLOT_MASK) * WORDS + n / 2u]);
     return select(pair.x, pair.y, (n & 1u) == 1u);
 }
 
@@ -576,6 +592,14 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let pal = array<vec3<f32>, 8>(vec3<f32>(1.0, 0.2, 0.2), vec3<f32>(1.0, 0.6, 0.1), vec3<f32>(1.0, 1.0, 0.2), vec3<f32>(0.3, 0.9, 0.3), vec3<f32>(0.2, 0.9, 0.9), vec3<f32>(0.3, 0.4, 1.0), vec3<f32>(0.7, 0.3, 1.0), vec3<f32>(0.6, 0.6, 0.6));
         let lit = 0.4 + 0.6 * max(dot(normalize(hit.n), -hit.d), 0.0);
         return vec4<f32>(pal[min(hit.k, 7u)] * lit, 1.0);
+    }
+    if ((V.flags.x & 2048u) != 0u && hit.t >= 0.0 && hit.slot != AIR) {
+        // The cache's error in the brick hit: green none, then yellow, orange, red to 63.
+        let e = (hit.slot >> 24u) & 63u;
+        let lit = 0.4 + 0.6 * max(dot(normalize(hit.n), -hit.d), 0.0);
+        var col = vec3<f32>(0.2, 0.9, 0.2);
+        if (e >= 63u) { col = vec3<f32>(1.0, 0.1, 0.1); } else if (e >= 16u) { col = vec3<f32>(1.0, 0.5, 0.1); } else if (e >= 4u) { col = vec3<f32>(1.0, 0.9, 0.1); } else if (e >= 1u) { col = vec3<f32>(0.6, 0.9, 0.6); }
+        return vec4<f32>(col * lit, 1.0);
     }
     if ((V.flags.x & 32u) != 0u) {
         return vec4<f32>(f32(dbg_bricks) / 256.0, f32(dbg_pieces) / 32.0, f32(dbg_cells) / 512.0, 1.0);

@@ -7,27 +7,11 @@
 // to a word; a node within `resolve` of zero is marked 0x8000 for the CPU to read again in
 // double precision (single precision may have its sign wrong there).
 
-struct Shape {
-    // The map's rows (xyz) and translation (w).
-    m0: vec4<f32>,
-    m1: vec4<f32>,
-    m2: vec4<f32>,
-    // The kind's numbers: sphere r; cuboid half sides; frustum h, r1, r2; slab h; circle r;
-    // rectangle half sides.
-    a: vec4<f32>,
-    // A plane shape's 2D map: rows (m00, m01, t0) and (m10, m11, t1); p0.w its divisor.
-    p0: vec4<f32>,
-    p1: vec4<f32>,
-    // x kind, y lift (0 x y, 1 rho z), z first table entry, w table entries.
-    k: vec4<u32>,
-    // x the shape's divisor.
-    d: vec4<f32>,
-};
-
 struct Brick {
     // First node (xyz) and cell side (w).
     o: vec4<f32>,
-    // x first instruction, y instructions, z the atlas slot its values go to.
+    // x first instruction, y instructions, z the atlas slot its values go to, w where its
+    // tape goes for the caster (NONE: nowhere).
     t: vec4<u32>,
 };
 
@@ -35,203 +19,37 @@ struct Params {
     clamp: f32,
     resolve: f32,
     bricks: u32,
-    pad: u32,
+    // 1: copy each brick's tape to `tapes` at its slot (for the caster), 0: not.
+    keep_tapes: u32,
 };
 
-@group(0) @binding(0) var<storage, read> shapes: array<Shape>;
-// Polygon edges (a.xy, b.xy) and triangle corners (xyz), by the shapes' table ranges.
-@group(0) @binding(1) var<storage, read> tables: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> ops: array<vec4<u32>>;
-@group(0) @binding(3) var<storage, read> bricks: array<Brick>;
-@group(0) @binding(4) var<storage, read> params: Params;
+@group(0) @binding(0) var<storage, read> bricks: array<Brick>;
+@group(0) @binding(1) var<uniform> params: Params;
 // The atlas: WORDS words a slot.
-@group(0) @binding(5) var<storage, read_write> words: array<u32>;
-@group(0) @binding(6) var<storage, read_write> flags: array<u32>;
+@group(0) @binding(2) var<storage, read_write> words: array<u32>;
+@group(0) @binding(3) var<storage, read_write> flags: array<u32>;
+// (4, 5 and 6 in field.wgsl: shapes, tables, and the batch's tapes.)
 // The nodes left to the CPU: [0] how many, then (brick in the batch) * 1024 + node.
 @group(0) @binding(7) var<storage, read_write> rechecks: array<atomic<u32>>;
+// The bricks' tapes for the caster (`store::Pool`): entry [slot] is the slot's header
+// (where its tape starts, its length; 0: none), and the tapes are in chunks after the
+// headers, at the offset the store chose (the brick's t.w; NONE: no room).
+@group(0) @binding(8) var<storage, read_write> tapes: array<vec4<u32>>;
 
 var<workgroup> seen: atomic<u32>;
+// The most the cached surface strays from the exact one in the brick (f32 bits; `bake`).
+var<workgroup> worst: atomic<u32>;
+// Each cell's error class, two bits a cell (cache.rs `WORDS`).
+var<workgroup> classes: array<atomic<u32>, 32>;
+// The same, each cell given the largest class among it and its neighbors in the brick.
+var<workgroup> wide: array<atomic<u32>, 32>;
 
-// The longest tape a brick may have here (longer ones are read on the CPU).
-const REGS: u32 = 64u;
-
-fn box3(p: vec3<f32>, h: vec3<f32>) -> f32 {
-    let q = abs(p) - h;
-    return length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
-}
-
-fn rect(p: vec2<f32>, h: vec2<f32>) -> f32 {
-    let q = abs(p) - h;
-    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
-}
-
-// A frustum about +z from z = -hh (radius r1) to z = hh (r2) (Quilez's capped cone).
-fn frustum(p: vec3<f32>, hh: f32, r1: f32, r2: f32) -> f32 {
-    let q = vec2<f32>(length(p.xy), p.z);
-    let k1 = vec2<f32>(r2, hh);
-    let k2 = vec2<f32>(r2 - r1, 2.0 * hh);
-    let ca = vec2<f32>(q.x - min(q.x, select(r2, r1, q.y < 0.0)), abs(q.y) - hh);
-    let cb = q - k1 + k2 * clamp(dot(k1 - q, k2) / dot(k2, k2), 0.0, 1.0);
-    let s = select(1.0, -1.0, cb.x < 0.0 && ca.y < 0.0);
-    return s * sqrt(min(dot(ca, ca), dot(cb, cb)));
-}
-
-fn extrude(d: f32, wz: f32) -> f32 {
-    return min(max(d, wz), 0.0) + length(max(vec2<f32>(d, wz), vec2<f32>(0.0)));
-}
-
-fn seg2(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
-    let ab = b - a;
-    let l2 = dot(ab, ab);
-    var t = 0.0;
-    if (l2 > 0.0) {
-        t = clamp(dot(p - a, ab) / l2, 0.0, 1.0);
-    }
-    return length(p - a - ab * t);
-}
-
-// Even-odd edges: the distance to the nearest, negative inside.
-fn edges(p: vec2<f32>, first: u32, n: u32) -> f32 {
-    var d = 1.0e30;
-    var inside = false;
-    for (var i = 0u; i < n; i++) {
-        let e = tables[first + i];
-        d = min(d, seg2(p, e.xy, e.zw));
-        if ((e.y > p.y) != (e.w > p.y)) {
-            let x = e.x + (p.y - e.y) / (e.w - e.y) * (e.z - e.x);
-            if (p.x < x) {
-                inside = !inside;
-            }
-        }
-    }
-    return select(d, -d, inside);
-}
-
-fn tri_closest(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
-    let ab = b - a;
-    let ac = c - a;
-    let ap = p - a;
-    let d1 = dot(ab, ap);
-    let d2 = dot(ac, ap);
-    if (d1 <= 0.0 && d2 <= 0.0) { return a; }
-    let bp = p - b;
-    let d3 = dot(ab, bp);
-    let d4 = dot(ac, bp);
-    if (d3 >= 0.0 && d4 <= d3) { return b; }
-    let vc = d1 * d4 - d3 * d2;
-    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) { return a + ab * (d1 / (d1 - d3)); }
-    let cp = p - c;
-    let d5 = dot(ab, cp);
-    let d6 = dot(ac, cp);
-    if (d6 >= 0.0 && d5 <= d6) { return c; }
-    let vb = d5 * d2 - d1 * d6;
-    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) { return a + ac * (d2 / (d2 - d6)); }
-    let va = d3 * d6 - d5 * d4;
-    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
-        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    }
-    let den = 1.0 / (va + vb + vc);
-    return a + ab * (vb * den) + ac * (vc * den);
-}
-
-fn solid_angle(p: vec3<f32>, a0: vec3<f32>, b0: vec3<f32>, c0: vec3<f32>) -> f32 {
-    let a = a0 - p;
-    let b = b0 - p;
-    let c = c0 - p;
-    let la = length(a);
-    let lb = length(b);
-    let lc = length(c);
-    let num = dot(a, cross(b, c));
-    let den = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
-    return 2.0 * atan2(num, den);
-}
-
-// A closed mesh: the distance to the nearest triangle, signed by the winding number.
-fn mesh(p: vec3<f32>, first: u32, n: u32) -> f32 {
-    var d2 = 1.0e30;
-    var w = 0.0;
-    for (var i = 0u; i < n; i++) {
-        let a = tables[first + 3u * i].xyz;
-        let b = tables[first + 3u * i + 1u].xyz;
-        let c = tables[first + 3u * i + 2u].xyz;
-        let k = tri_closest(p, a, b, c) - p;
-        d2 = min(d2, dot(k, k));
-        w += solid_angle(p, a, b, c);
-    }
-    let d = sqrt(d2);
-    return select(d, -d, abs(w / 12.566370614359172) > 0.5);
-}
-
-fn shape_sd(k: u32, p: vec3<f32>) -> f32 {
-    let s = shapes[k];
-    let q = vec3<f32>(dot(s.m0.xyz, p) + s.m0.w, dot(s.m1.xyz, p) + s.m1.w, dot(s.m2.xyz, p) + s.m2.w);
-    var v = 0.0;
-    switch s.k.x {
-        case 0u: {
-            v = length(q) - s.a.x;
-        }
-        case 1u: {
-            v = box3(q, s.a.xyz);
-        }
-        case 2u: {
-            v = frustum(q - vec3<f32>(0.0, 0.0, 0.5 * s.a.x), 0.5 * s.a.x, s.a.y, s.a.z);
-        }
-        case 3u: {
-            v = mesh(q, s.k.z, s.k.w);
-        }
-        case 4u: {
-            v = abs(q.z - 0.5 * s.a.x) - 0.5 * s.a.x;
-        }
-        default: {
-            var l = q.xy;
-            if (s.k.y == 1u) {
-                l = vec2<f32>(length(q.xy), q.z);
-            }
-            let r = vec2<f32>(dot(s.p0.xy, l) + s.p0.z, dot(s.p1.xy, l) + s.p1.z);
-            var d = 0.0;
-            if (s.k.x == 5u) {
-                d = length(r) - s.a.x;
-            } else if (s.k.x == 6u) {
-                d = rect(r, s.a.xy);
-            } else {
-                d = edges(r, s.k.z, s.k.w);
-            }
-            v = d / s.p0.w;
-        }
-    }
-    return v / s.d.x;
-}
-
-fn field(first: u32, n: u32, p: vec3<f32>) -> f32 {
-    var reg: array<f32, REGS>;
-    for (var i = 0u; i < n; i++) {
-        let op = ops[first + i];
-        var v = 0.0;
-        switch op.x {
-            case 0u: {
-                v = bitcast<f32>(op.w);
-            }
-            case 1u: {
-                v = shape_sd(op.y, p);
-            }
-            case 2u: {
-                v = min(reg[op.y], reg[op.z]);
-            }
-            case 3u: {
-                v = max(reg[op.y], reg[op.z]);
-            }
-            case 4u: {
-                v = -reg[op.y];
-            }
-            default: {
-                v = extrude(reg[op.y], reg[op.z]);
-            }
-        }
-        reg[i] = v;
-    }
-    return reg[n - 1u];
-}
-
+// The registers a tape may use (bake.rs `REGS`; tapes needing more are read on the CPU).
+const REGS: u32 = 16u;
+const NONE: u32 = 0xffffffffu;
+// Words to a slot, and to its values (cache.rs `WORDS`, `VALUE_WORDS`).
+const WORDS: u32 = 429u;
+const VALUE_WORDS: u32 = 365u;
 fn quantize(v: f32) -> u32 {
     if (!(abs(v) > params.resolve) || !(abs(v) < 1.0e29)) {
         // Within resolve of zero, or a NaN: read again on the CPU. (+-1e30 stands for
@@ -258,6 +76,17 @@ fn seen_bits(q: u32) -> u32 {
     return b;
 }
 
+// A node's stored value read back from the atlas, as a fraction of the clamp (a node left
+// to the CPU, within single precision of zero, as zero).
+fn stored_at(slot: u32, n: u32) -> f32 {
+    let w = words[slot * WORDS + n / 2u];
+    let q = (w >> (16u * (n % 2u))) & 0xffffu;
+    if (q == 0x8000u) {
+        return 0.0;
+    }
+    return f32(i32(q << 16u) >> 16u) / 32767.0;
+}
+
 fn node(b: Brick, n: u32) -> f32 {
     let c = vec3<f32>(f32(n % 9u), f32((n / 9u) % 9u), f32(n / 81u));
     return field(b.t.x, b.t.y, b.o.xyz + b.o.w * c);
@@ -280,12 +109,17 @@ fn bake(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
     let i = wg.x + 65535u * wg.y;
     if (t == 0u) {
         atomicStore(&seen, 0u);
+        atomicStore(&worst, 0u);
+    }
+    if (t < 32u) {
+        atomicStore(&classes[t], 0u);
+        atomicStore(&wide[t], 0u);
     }
     workgroupBarrier();
     if (i < params.bricks) {
         let b = bricks[i];
         var s = 0u;
-        for (var w = t; w < 365u; w += 64u) {
+        for (var w = t; w < VALUE_WORDS; w += 64u) {
             let lo = stored(b, i, 2u * w);
             s |= seen_bits(lo);
             var hi = 0u;
@@ -293,12 +127,92 @@ fn bake(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
                 hi = stored(b, i, 2u * w + 1u);
                 s |= seen_bits(hi);
             }
-            words[b.t.z * 365u + w] = lo | (hi << 16u);
+            words[b.t.z * WORDS + w] = lo | (hi << 16u);
         }
         atomicOr(&seen, s);
+        // The brick's tape, for the caster to finish hits on.
+        if (params.keep_tapes != 0u) {
+            let at = b.t.w;
+            let n = select(b.t.y, 0u, at == NONE);
+            if (t == 0u) {
+                tapes[b.t.z] = vec4<u32>(select(at, 0u, at == NONE), n, 0u, 0u);
+            }
+            for (var k = t; k < n; k += 64u) {
+                tapes[at + k] = tape[b.t.x + k];
+            }
+        }
+    }
+    storageBarrier();
+    workgroupBarrier();
+    // How far the cache's surface strays from the exact one: at the center of each cell
+    // either surface may cross (its stored corners change sign, or the exact field there is
+    // within half the cell's diagonal), the trilinear value of its stored corners against
+    // the exact field. Such a cell's corners are all within the clamp, so the clamp adds no
+    // error of its own (a cell wholly to one side, its corners cut at the clamp, would read
+    // as wrong where nothing is drawn). The caster traces a brick on the exact field where
+    // this is more than a fraction of a pixel (caster.wgsl `walk`).
+    if (i < params.bricks && params.keep_tapes != 0u) {
+        let b = bricks[i];
+        let c = params.clamp;
+        var most = 0.0;
+        for (var k = t; k < 512u; k += 64u) {
+            let x = k % 8u;
+            let y = (k / 8u) % 8u;
+            let z = k / 64u;
+            let n0 = x + 9u * (y + 9u * z);
+            var sum = 0.0;
+            var lo = 1.0;
+            var hi = -1.0;
+            for (var j = 0u; j < 8u; j++) {
+                let v = stored_at(b.t.z, n0 + (j & 1u) + 9u * ((j >> 1u) & 1u) + 81u * (j >> 2u));
+                sum += v;
+                lo = min(lo, v);
+                hi = max(hi, v);
+            }
+            let cached = sum / 8.0 * c;
+            let exact = clamp(field(b.t.x, b.t.y, b.o.xyz + b.o.w * (vec3<f32>(f32(x), f32(y), f32(z)) + 0.5)), -c, c);
+            if ((lo <= 0.0 && hi > 0.0) || abs(exact) <= 0.8660254 * b.o.w) {
+                let e = abs(cached - exact);
+                most = max(most, e);
+                let h = b.o.w;
+                let cls = select(select(select(3u, 2u, e <= 0.5 * h), 1u, e <= 0.125 * h), 0u, e <= 0.03125 * h);
+                atomicOr(&classes[k / 16u], cls << (2u * (k % 16u)));
+            }
+        }
+        atomicMax(&worst, bitcast<u32>(most));
     }
     workgroupBarrier();
+    // A cell's error is read at its center, and a rim's is largest at the edge itself, which
+    // may pass near the cell's corner: each cell takes the largest class of its neighbors.
+    for (var k = t; k < 512u; k += 64u) {
+        let x = i32(k % 8u);
+        let y = i32((k / 8u) % 8u);
+        let z = i32(k / 64u);
+        var cls = 0u;
+        for (var dz = -1; dz <= 1; dz++) {
+            for (var dy = -1; dy <= 1; dy++) {
+                for (var dx = -1; dx <= 1; dx++) {
+                    let q = vec3<i32>(x + dx, y + dy, z + dz);
+                    if (all(q >= vec3<i32>(0)) && all(q < vec3<i32>(8))) {
+                        let m = u32(q.x + 8 * (q.y + 8 * q.z));
+                        cls = max(cls, (atomicLoad(&classes[m / 16u]) >> (2u * (m % 16u))) & 3u);
+                    }
+                }
+            }
+        }
+        atomicOr(&wide[k / 16u], cls << (2u * (k % 16u)));
+    }
+    workgroupBarrier();
+    if (i < params.bricks && t < 32u) {
+        let at = bricks[i].t.z * WORDS + VALUE_WORDS + t;
+        let keep = params.keep_tapes != 0u;
+        words[at] = select(0u, atomicLoad(&classes[t]), keep);
+        words[at + 32u] = select(0u, atomicLoad(&wide[t]), keep);
+    }
     if (t == 0u && i < params.bricks) {
-        flags[i] = atomicLoad(&seen);
+        // The error in 64ths of a cell, at most 63, in bits 16 to 21.
+        let err = bitcast<f32>(atomicLoad(&worst));
+        let e64 = u32(min(ceil(err / bricks[i].o.w * 64.0), 63.0));
+        flags[i] = atomicLoad(&seen) | (e64 << 16u);
     }
 }

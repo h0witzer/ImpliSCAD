@@ -35,8 +35,8 @@ use isc_field::Solid;
 use isc_tape::Op;
 use rayon::prelude::*;
 
-use crate::bake::{GpuBake, BATCH, MAX_OPS, NOT_AIR, NOT_POSITIVE, NOT_SOLID};
-use crate::cache::{clamp_of, levels_for, node_at, positive, skips, Brick, Cache, ABSENT, AIR, B, LEVEL_BRICKS, MAX_LEVELS, NODES, POSITIVE, SKIP, SOLID, WORDS};
+use crate::bake::{GpuBake, BATCH, NOT_AIR, NOT_POSITIVE, NOT_SOLID};
+use crate::cache::{clamp_of, levels_for, node_at, positive, skips, Brick, Cache, ABSENT, AIR, B, LEVEL_BRICKS, MAX_LEVELS, NODES, POSITIVE, SKIP, SLOT_MASK, SOLID, WORDS, ERROR_SHIFT};
 use crate::source::{FieldSource, Model, Read};
 
 /// Bricks a step bakes: a few milliseconds of GPU time, so frames keep coming while a view
@@ -276,6 +276,62 @@ fn choose(b: isc_field::geom::Aabb, s: &Sight, seen: &[(V3, f64)], floor: i32, n
     out
 }
 
+/// Where the bricks' tapes are kept for the caster, in one buffer of 16-byte entries:
+/// first a header for each atlas slot (where its tape starts, how long; 0: none), then
+/// chunks of 16, 32 and 64 instructions, one taken for each brick baked with a tape and
+/// given back when its slot is baked into again. Most tapes are short (the plate's finer
+/// levels nearly all under 8), so chunks of each size are kept in proportion: a slot's
+/// worth of 16s, an eighth of 32s, a sixteenth of 64s. Where a size runs out, a brick keeps
+/// no tape and its hits stay as the cache has them.
+struct Pool {
+    base: [u32; 3],
+    count: [u32; 3],
+    fresh: [u32; 3],
+    free: [Vec<u32>; 3],
+    held: QuickMap<u32, (usize, u32)>,
+}
+
+const CHUNKS_OF: [u32; 3] = [16, 32, 64];
+
+impl Pool {
+    fn new(slots: u32) -> Pool {
+        let count = [slots, slots / 8 + 1, slots / 16 + 1];
+        let mut base = [0u32; 3];
+        let mut at = slots;
+        for k in 0..3 {
+            base[k] = at;
+            at += count[k] * CHUNKS_OF[k];
+        }
+        Pool { base, count, fresh: [0; 3], free: [Vec::new(), Vec::new(), Vec::new()], held: QuickMap::default() }
+    }
+
+    /// Entries the buffer takes.
+    fn entries(&self) -> u64 {
+        (self.base[2] + self.count[2] * CHUNKS_OF[2]) as u64
+    }
+
+    /// A chunk for a tape of n instructions, held for `slot`: where it starts.
+    fn take(&mut self, slot: u32, n: usize) -> Option<u32> {
+        let k = CHUNKS_OF.iter().position(|&c| n <= c as usize)?;
+        let c = match self.free[k].pop() {
+            Some(c) => c,
+            None if self.fresh[k] < self.count[k] => {
+                self.fresh[k] += 1;
+                self.fresh[k] - 1
+            }
+            None => return None,
+        };
+        self.held.insert(slot, (k, c));
+        Some(self.base[k] + c * CHUNKS_OF[k])
+    }
+
+    fn release(&mut self, slot: u32) {
+        if let Some((k, c)) = self.held.remove(&slot) {
+            self.free[k].push(c);
+        }
+    }
+}
+
 /// The version of a cell size on screen.
 struct Shown {
     lo: V3,
@@ -329,6 +385,9 @@ pub struct Store {
     adapter: String,
     pub atlas: wgpu::Buffer,
     pub map: wgpu::Buffer,
+    /// The bricks' tapes, for the caster to trace the exact field on (`Pool`).
+    pub tapes: wgpu::Buffer,
+    pool: Pool,
     /// The frame the caster reads in (the model's low corner), for single precision.
     pub origin: V3,
     capacity: u32,
@@ -386,6 +445,8 @@ impl Store {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        let pool = Pool::new(capacity);
+        let tapes = device.create_buffer(&wgpu::BufferDescriptor { label: Some("brick tapes"), size: pool.entries() * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let map = device.create_buffer(&wgpu::BufferDescriptor { label: Some("brick map"), size: (2 * MAX_LEVELS * REGION * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let b = cache.bounds();
         let origin = if b.is_empty() { V3::ZERO } else { b.min };
@@ -397,6 +458,8 @@ impl Store {
             adapter,
             atlas,
             map,
+            tapes,
+            pool,
             origin,
             capacity,
             fresh: 0,
@@ -631,8 +694,8 @@ impl Store {
                 Some(gone.len()).inspect(|_| {
                     for k in &gone {
                         if let Some(Res::Slot(s)) = self.resident.remove(k) {
-                            self.owner.remove(&(s & !POSITIVE));
-                            self.waiting.push((self.gen + 1, s & !POSITIVE));
+                            self.owner.remove(&(s & SLOT_MASK));
+                            self.waiting.push((self.gen + 1, s & SLOT_MASK));
                         }
                     }
                 })
@@ -703,7 +766,7 @@ impl Store {
             let bk = [key.1[0] - g0[0], key.1[1] - g0[1], key.1[2] - g0[2]];
             (0..3).all(|i| bk[i] >= 0 && bk[i] < nb[i]) && {
                 let m = map[(bk[0] + nb[0] * (bk[1] + nb[1] * bk[2])) as usize];
-                m < SKIP && m & !POSITIVE == s
+                m < SKIP && m & SLOT_MASK == s
             }
         };
         // Bricks the versions being baked use, and those on screen (maybe older placements).
@@ -745,14 +808,19 @@ impl Store {
         let tape = self.cache.src.tape().expect("a store's model has a tape");
         let tapes: Vec<Arc<Vec<Op>>> = bricks.iter().map(|&b| p.tapes[p.at(b)].clone().expect("a brick to read has a tape")).collect();
         let origins: Vec<V3> = bricks.iter().map(|&b| p.first(b)).collect();
-        let (gpu, cpu): (Vec<usize>, Vec<usize>) = (0..bricks.len()).partition(|&i| tapes[i].len() <= MAX_OPS);
+        let (gpu, cpu): (Vec<usize>, Vec<usize>) = (0..bricks.len()).partition(|&i| crate::bake::pack_tape(&tapes[i]).is_some());
         let mut done: Vec<(usize, Res)> = Vec::with_capacity(bricks.len());
         if !gpu.is_empty() {
             let o: Vec<V3> = gpu.iter().map(|&i| origins[i]).collect();
             let t: Vec<&[Op]> = gpu.iter().map(|&i| tapes[i].as_slice()).collect();
             let s: Vec<u32> = gpu.iter().map(|&i| slots[i]).collect();
             let tb = std::time::Instant::now();
-            let placed = self.bake.bake_into(&self.atlas, &o, &t, &s, h, clamp, self.resolve)?;
+            // Room for each tape: the slot's last one goes back first.
+            let at: Vec<u32> = gpu.iter().map(|&i| {
+                self.pool.release(slots[i]);
+                self.pool.take(slots[i], tapes[i].len()).unwrap_or(u32::MAX)
+            }).collect();
+            let placed = self.bake.bake_into(&self.atlas, Some((&self.tapes, &at)), &o, &t, &s, h, clamp, self.resolve)?;
             self.stats.longest_bake = self.stats.longest_bake.max(tb.elapsed().as_secs_f64());
             // Nodes within single precision of zero: read again here, written back in place.
             let cache = &self.cache;
@@ -778,7 +846,11 @@ impl Store {
             self.bake.patch(&self.atlas, &patches);
             for (j, &i) in gpu.iter().enumerate() {
                 let f = placed.flags[j];
-                done.push((i, if f & NOT_AIR == 0 { Res::Air } else if f & NOT_SOLID == 0 { Res::Solid } else if f & NOT_POSITIVE == 0 { Res::Slot(slots[i] | POSITIVE) } else { Res::Slot(slots[i]) }));
+                // The map entry: the slot, how far the cache strays from the exact surface
+                // there, and whether every node is above zero.
+                let err = ((f >> crate::bake::ERROR_SHIFT) & 63) << ERROR_SHIFT;
+                let pos = if f & NOT_POSITIVE == 0 { POSITIVE } else { 0 };
+                done.push((i, if f & NOT_AIR == 0 { Res::Air } else if f & NOT_SOLID == 0 { Res::Solid } else { Res::Slot(slots[i] | err | pos) }));
             }
         }
         if !cpu.is_empty() {
@@ -798,6 +870,9 @@ impl Store {
                         Brick::Solid => Res::Solid,
                         Brick::Words(w) => {
                             self.bake.write(&self.atlas, slots[i], &w);
+                            // Its tape is too long for the GPU: none for the caster.
+                            self.pool.release(slots[i]);
+                            self.queue.write_buffer(&self.tapes, slots[i] as u64 * 16, &[0u8; 16]);
                             Res::Slot(if positive(&w) { slots[i] | POSITIVE } else { slots[i] })
                         }
                     },
@@ -812,7 +887,7 @@ impl Store {
             let idx = p.at(bk);
             p.map[idx] = match r {
                 Res::Slot(s) => {
-                    self.owner.insert(s & !POSITIVE, key);
+                    self.owner.insert(s & SLOT_MASK, key);
                     s
                 }
                 Res::Air => {
@@ -863,8 +938,13 @@ impl Store {
     pub fn words(&self, key: (i32, [i64; 3])) -> Option<Vec<u32>> {
         let Some(Res::Slot(s)) = self.resident.get(&key) else { return None };
         let bytes = (WORDS * 4) as u64;
-        let raw = crate::bake::read_range(&self.device, &self.queue, &self.atlas, (*s & !POSITIVE) as u64 * bytes, bytes).ok()?;
+        let raw = crate::bake::read_range(&self.device, &self.queue, &self.atlas, (*s & SLOT_MASK) as u64 * bytes, bytes).ok()?;
         Some(bytemuck::cast_slice::<u8, u32>(&raw).to_vec())
+    }
+
+    /// The model's shapes and their tables on the GPU (they change on a reload).
+    pub fn shapes(&self) -> (&wgpu::Buffer, &wgpu::Buffer) {
+        self.bake.shapes()
     }
 
     /// The levels' cell sides, finest first.

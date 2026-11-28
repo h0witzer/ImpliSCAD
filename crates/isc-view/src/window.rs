@@ -39,8 +39,11 @@ enum Back {
     Levels(Vec<Arc<Level>>, String),
     /// A new model: its box, for fitting the view.
     Model(isc_field::Aabb),
-    /// A store's buffers to draw from, its frame, and where to say which publish is drawn.
-    Attach { map: wgpu::Buffer, atlas: wgpu::Buffer, origin: V3, applied: Arc<AtomicU64> },
+    /// A store's buffers to draw from (map, atlas, shapes, tables, tapes), its frame, and
+    /// where to say which publish is drawn.
+    Attach { buffers: [wgpu::Buffer; 5], origin: V3, applied: Arc<AtomicU64> },
+    /// The model's shapes and tables anew (a reload kept the store).
+    Reshape(wgpu::Buffer, wgpu::Buffer),
     /// A store's levels as they stand, and a line for the title.
     Publish(crate::store::Publish, String),
     Error(String),
@@ -101,6 +104,8 @@ fn store_baker(load: Loader, asks: Receiver<Ask>, back: Sender<Back>, wake: Even
                     let made = match store.as_mut() {
                         Some(st) if same_box => st.reload(solid).map(|d| {
                             eprintln!("reloaded: {}", d.map_or("everything changed".into(), |n| format!("{n} kept bricks dropped")));
+                            let (shapes, tables) = st.shapes();
+                            send(Back::Reshape(shapes.clone(), tables.clone()));
                             None
                         }),
                         _ => crate::store::Store::new(solid, d.clone(), q.clone(), name.clone(), 256 << 20).map(Some),
@@ -108,7 +113,8 @@ fn store_baker(load: Loader, asks: Receiver<Ask>, back: Sender<Back>, wake: Even
                     match made {
                         Ok(Some(st)) => {
                             send(Back::Model(st.cache.bounds()));
-                            send(Back::Attach { map: st.map.clone(), atlas: st.atlas.clone(), origin: st.origin, applied: st.applied.clone() });
+                            let (shapes, tables) = st.shapes();
+                            send(Back::Attach { buffers: [st.map.clone(), st.atlas.clone(), shapes.clone(), tables.clone(), st.tapes.clone()], origin: st.origin, applied: st.applied.clone() });
                             store = Some(st);
                         }
                         Ok(None) => {}
@@ -413,11 +419,16 @@ impl ApplicationHandler<()> for App {
                     self.status = "baking".into();
                     self.ask();
                 }
-                Back::Attach { map, atlas, origin, applied } => {
+                Back::Attach { buffers: [map, atlas, shapes, tables, tapes], origin, applied } => {
                     if let Some(g) = &mut self.gfx {
-                        g.r.attach(&map, &atlas, origin);
+                        g.r.attach(&map, &atlas, [&shapes, &tables, &tapes], origin);
                     }
                     self.applied = Some(applied);
+                }
+                Back::Reshape(shapes, tables) => {
+                    if let Some(g) = &mut self.gfx {
+                        g.r.reshape(&shapes, &tables);
+                    }
                 }
                 Back::Publish(p, status) => {
                     if let Some(g) = &mut self.gfx {

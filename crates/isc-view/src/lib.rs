@@ -94,7 +94,8 @@ fn shot_store(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32)) -> Result<S
     if b.is_empty() {
         return Err("the model is empty".into());
     }
-    r.attach(&store.map, &store.atlas, store.origin);
+    let (shapes, tables) = store.shapes();
+    r.attach(&store.map, &store.atlas, [shapes, tables, &store.tapes], store.origin);
     let cam = cam.unwrap_or_else(|| Camera::fit(b));
     let t = std::time::Instant::now();
     store.plan_view(&cam, w, h, store::lod());
@@ -135,7 +136,8 @@ pub fn drive(solid: Solid, (w, h): (u32, u32), steps: u32, factor: f64, turn: Op
     if b.is_empty() {
         return Err("the model is empty".into());
     }
-    r.attach(&store.map, &store.atlas, store.origin);
+    let (shapes, tables) = store.shapes();
+    r.attach(&store.map, &store.atlas, [shapes, tables, &store.tapes], store.origin);
     let mut cam = Camera::fit(b);
     if let Some((_, zoom)) = turn {
         cam.dist /= zoom;
@@ -237,6 +239,21 @@ pub fn check<S: FieldSource>(cache: &Cache<S>, r: &Renderer, cam: &Camera, (w, h
         }
         deep
     };
+    // Whether the ray's first stretch through material from t0 on is longer than half a pixel
+    // there (thinner, a clip cannot be seen, and the caster may step over it); the reference hit
+    // reads just outside, so the stretch is read from a step in.
+    let seen = |dir: V3, t0: f64| {
+        let need = 0.5 * pixel_angle * t0;
+        let step = need / 8.0;
+        let mut t = t0 + step;
+        while t < t0 + need {
+            if solid.sd(eye + dir * t) > 0.0 {
+                return false;
+            }
+            t += step;
+        }
+        true
+    };
     let results: Vec<(bool, Option<f64>, bool, bool, f64, f64)> = (0..(w * h) as usize)
         .into_par_iter()
         .map(|i| {
@@ -249,8 +266,9 @@ pub fn check<S: FieldSource>(cache: &Cache<S>, r: &Renderer, cam: &Camera, (w, h
             let air = cached.map_or(0.0, |a| solid.sd(eye + dir * a).max(0.0));
             match (cached, exact) {
                 (Some(a), Some(e)) => (true, Some(a - e), false, false, if a - e > finest { depth(dir, e, a) } else { 0.0 }, air),
-                // The cache saw nothing where the field has material: passed through it.
-                (None, Some(e)) => (false, None, true, false, depth(dir, e, reach), 0.0),
+                // The caster saw nothing where the field has material wider than half a
+                // pixel: passed through it.
+                (None, Some(e)) => (false, None, seen(dir, e), false, depth(dir, e, reach), 0.0),
                 (Some(_), None) => (true, None, false, true, 0.0, air),
                 (None, None) => (false, None, false, false, 0.0, 0.0),
             }
@@ -292,6 +310,7 @@ mod tests {
         let cell = shot.cam.pixel(200) * 2.0;
         let p = shot.renderer.hit_at(&shot.cam, 300, 200, 150.0, 100.0).unwrap().expect("the middle pixel meets the bracket");
         assert!(solid.sd(p).abs() <= cell, "the pick at {p:?} reads {} off the surface (cell {cell})", solid.sd(p));
-        assert!(shot.renderer.hit_at(&shot.cam, 300, 200, 1.0, 1.0).unwrap().is_none(), "the corner pixel meets nothing");
+        let corner = shot.renderer.hit_at(&shot.cam, 300, 200, 1.0, 1.0).unwrap();
+        assert!(corner.is_none(), "the corner pixel meets nothing, not {corner:?} (field {:?})", corner.map(|p| solid.sd(p)));
     }
 }

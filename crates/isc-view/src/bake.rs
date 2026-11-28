@@ -11,8 +11,12 @@ use isc_tape::{Kind, Lift, Op, Tape};
 
 use crate::cache::WORDS;
 
-/// The longest tape the interpreter takes (`REGS` in bake.wgsl).
+/// The longest tape the interpreter takes, and the registers it may use (`REGS` in the
+/// shaders; `pack_tape` gives them out).
 pub const MAX_OPS: usize = 64;
+pub const REGS: u32 = 16;
+/// The shader shared by the bake and the caster: the shapes and the interpreter.
+pub const FIELD_WGSL: &str = include_str!("field.wgsl");
 /// Bricks in one dispatch, at most.
 pub const BATCH: usize = 16384;
 /// Flags: a node not stored as full air, one not as full material, one marked for the CPU.
@@ -21,6 +25,9 @@ pub const NOT_SOLID: u32 = 2;
 pub const RECHECKS: u32 = 4;
 /// A node at or below zero (or left to the CPU).
 pub const NOT_POSITIVE: u32 = 8;
+/// Bits 16 to 21 of a brick's flags: how far its cached surface strays from the exact one,
+/// in 64ths of a cell (at most 63).
+pub const ERROR_SHIFT: u32 = 16;
 /// A node the GPU leaves to the CPU.
 pub const RECHECK: u16 = 0x8000;
 /// What the kernel reads for an infinite constant.
@@ -172,15 +179,63 @@ fn pack(tape: &Tape) -> (Vec<ShapeG>, Vec<[f32; 4]>) {
     (shapes, tables)
 }
 
-fn op_words(op: &Op) -> [u32; 4] {
-    match *op {
-        Op::Const(c) => [0, 0, 0, f(c).to_bits()],
-        Op::Shape(k) => [1, k, 0, 0],
-        Op::Min(a, b) => [2, a, b, 0],
-        Op::Max(a, b) => [3, a, b, 0],
-        Op::Neg(a) => [4, a, 0, 0],
-        Op::Extrude(a, b) => [5, a, b, 0],
+/// A tape as the interpreter (field.wgsl) reads it: each instruction (code | register
+/// written << 8, a, b, constant bits), operands given as registers. Registers are given out
+/// in order and each value's freed after its last use (a value used nowhere else is the
+/// root's, used at the end), so a register is reused as soon as it can be: a balanced tree
+/// of mins and maxes of n shapes needs about log2 n. None where the tape is longer than
+/// MAX_OPS or needs more than REGS registers (the CPU reads those bricks).
+pub fn pack_tape(ops: &[Op]) -> Option<Vec<[u32; 4]>> {
+    if ops.len() > MAX_OPS {
+        return None;
     }
+    let args = |op: &Op| -> [Option<u32>; 2] {
+        match *op {
+            Op::Min(a, b) | Op::Max(a, b) | Op::Extrude(a, b) => [Some(a), Some(b)],
+            Op::Neg(a) => [Some(a), None],
+            Op::Const(_) | Op::Shape(_) => [None, None],
+        }
+    };
+    let mut last = vec![usize::MAX; ops.len()];
+    for (i, op) in ops.iter().enumerate() {
+        for a in args(op).into_iter().flatten() {
+            last[a as usize] = i;
+        }
+    }
+    let (mut reg, mut free, mut next) = (vec![0u32; ops.len()], Vec::<u32>::new(), 0u32);
+    let mut out = Vec::with_capacity(ops.len());
+    for (i, op) in ops.iter().enumerate() {
+        let a = args(op);
+        let r = |x: Option<u32>| x.map_or(0, |x| reg[x as usize]);
+        let (ra, rb) = (r(a[0]), r(a[1]));
+        // Operands read here for the last time give their registers back first.
+        for x in a.into_iter().flatten() {
+            let x = x as usize;
+            if last[x] == i && !free.contains(&reg[x]) {
+                free.push(reg[x]);
+            }
+        }
+        let dst = match free.pop() {
+            Some(d) => d,
+            None => {
+                next += 1;
+                next - 1
+            }
+        };
+        if dst >= REGS {
+            return None;
+        }
+        reg[i] = dst;
+        out.push(match *op {
+            Op::Const(v) => [dst << 8, 0, 0, f(v).to_bits()],
+            Op::Shape(k) => [1 | (dst << 8), k, 0, 0],
+            Op::Min(..) => [2 | (dst << 8), ra, rb, 0],
+            Op::Max(..) => [3 | (dst << 8), ra, rb, 0],
+            Op::Neg(_) => [4 | (dst << 8), ra, 0, 0],
+            Op::Extrude(..) => [5 | (dst << 8), ra, rb, 0],
+        });
+    }
+    Some(out)
 }
 
 fn storage(dev: &wgpu::Device, label: &str, data: &[u8]) -> wgpu::Buffer {
@@ -237,10 +292,21 @@ impl GpuBake {
     /// it draws from), with the model's shapes uploaded.
     pub fn on(device: wgpu::Device, queue: wgpu::Queue, adapter: String, tape: &Tape) -> Result<GpuBake, String> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bake"), source: wgpu::ShaderSource::Wgsl(include_str!("bake.wgsl").into()) });
+        let code = format!("{FIELD_WGSL}\n{}", include_str!("bake.wgsl"));
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bake"), source: wgpu::ShaderSource::Wgsl(code.into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bake"),
-            entries: &[entry(0, true), entry(1, true), entry(2, true), entry(3, true), entry(4, true), entry(5, false), entry(6, false), entry(7, false)],
+            entries: &[
+                entry(0, true),
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                entry(2, false),
+                entry(3, false),
+                entry(4, true),
+                entry(5, true),
+                entry(6, true),
+                entry(7, false),
+                entry(8, false),
+            ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("bake"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("bake"), layout: Some(&pl), module: &module, entry_point: Some("bake"), compilation_options: Default::default(), cache: None });
@@ -261,7 +327,10 @@ impl GpuBake {
     /// `MAX_OPS` instructions) into its slot of `atlas`: F over `clamp` in 16 bits,
     /// `RECHECK` within `resolve` of zero (those nodes listed). At most `BATCH` bricks.
     #[allow(clippy::too_many_arguments)]
-    pub fn bake_into(&self, atlas: &wgpu::Buffer, origins: &[V3], tapes: &[&[Op]], slots: &[u32], h: f64, clamp: f64, resolve: f64) -> Result<Placed, String> {
+    /// With `keep`, each brick's tape is copied for the caster to that buffer at the offset
+    /// given for it (u32::MAX: none), and its slot's header written (`store::Pool`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bake_into(&self, atlas: &wgpu::Buffer, keep: Option<(&wgpu::Buffer, &[u32])>, origins: &[V3], tapes: &[&[Op]], slots: &[u32], h: f64, clamp: f64, resolve: f64) -> Result<Placed, String> {
         let dev = &self.device;
         let n = origins.len();
         assert!(n <= BATCH && tapes.len() == n && slots.len() == n);
@@ -273,14 +342,22 @@ impl GpuBake {
             .iter()
             .zip(tapes)
             .zip(slots)
-            .map(|((o, t), &slot)| {
+            .enumerate()
+            .map(|(i, ((o, t), &slot))| {
                 let first = ops.len() as u32;
-                ops.extend(t.iter().map(op_words));
-                BrickG { o: [o.x as f32, o.y as f32, o.z as f32, h as f32], t: [first, t.len() as u32, slot, 0] }
+                ops.extend(pack_tape(t).expect("a tape the GPU takes (`pack_tape`)"));
+                let at = keep.map_or(u32::MAX, |(_, at)| at[i]);
+                BrickG { o: [o.x as f32, o.y as f32, o.z as f32, h as f32], t: [first, t.len() as u32, slot, at] }
             })
             .collect();
-        let params: [u32; 4] = [(clamp as f32).to_bits(), (resolve as f32).to_bits(), n as u32, 0];
-        let (ob, bb, pb) = (storage(dev, "ops", bytemuck::cast_slice(&ops)), storage(dev, "bricks", bytemuck::cast_slice(&bricks)), storage(dev, "params", bytemuck::cast_slice(&params)));
+        let params: [u32; 4] = [(clamp as f32).to_bits(), (resolve as f32).to_bits(), n as u32, keep.is_some() as u32];
+        let pb = {
+            use wgpu::util::DeviceExt;
+            dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("params"), contents: bytemuck::cast_slice(&params), usage: wgpu::BufferUsages::UNIFORM })
+        };
+        let (ob, bb) = (storage(dev, "ops", bytemuck::cast_slice(&ops)), storage(dev, "bricks", bytemuck::cast_slice(&bricks)));
+        let spare = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("no tapes"), size: 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        let kept = keep.map_or(&spare, |k| k.0);
         let fb = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("flags"), size: (n * 4).max(16) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
         // Room for every node, the count first.
         let rb = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("rechecks"), size: ((n * crate::cache::NODES + 1) * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -288,7 +365,7 @@ impl GpuBake {
         let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bake"),
             layout: &self.layout,
-            entries: &[&self.shapes, &self.tables, &ob, &bb, &pb, atlas, &fb, &rb].iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect::<Vec<_>>(),
+            entries: &[&bb, &pb, atlas, &fb, &self.shapes, &self.tables, &ob, &rb, kept].iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect::<Vec<_>>(),
         });
         let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bake") });
         {
@@ -307,6 +384,11 @@ impl GpuBake {
             bytemuck::cast_slice::<u8, u32>(&raw)[1..=count].iter().map(|&x| (x / 1024, x % 1024)).collect()
         };
         Ok(Placed { flags, rechecks })
+    }
+
+    /// The model's shapes and their tables, as the kernels read them (bindings 4 and 5).
+    pub fn shapes(&self) -> (&wgpu::Buffer, &wgpu::Buffer) {
+        (&self.shapes, &self.tables)
     }
 
     /// Writes these words of `atlas` in place: (word, mask, bits) each.
@@ -346,10 +428,68 @@ impl GpuBake {
             let size = (os.len() * WORDS * 4) as u64;
             let atlas = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("words"), size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
             let slots: Vec<u32> = (0..os.len() as u32).collect();
-            let placed = self.bake_into(&atlas, os, ts, &slots, h, clamp, resolve)?;
+            let placed = self.bake_into(&atlas, None, os, ts, &slots, h, clamp, resolve)?;
             out.words.extend_from_slice(bytemuck::cast_slice::<u8, u32>(&read_back(&self.device, &self.queue, &atlas, size)?));
             out.flags.extend(placed.flags);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isc_tape::{Scratch, Special};
+
+    /// The packed program, run as the interpreter runs it (registers given out by
+    /// `pack_tape`), gives the tape's value.
+    fn run(t: &Tape, prog: &[[u32; 4]], p: V3) -> f64 {
+        let mut reg = [0.0f64; REGS as usize];
+        let mut last = 0;
+        for w in prog {
+            let (code, dst) = (w[0] & 0xff, (w[0] >> 8) as usize);
+            let v = match code {
+                0 => f32::from_bits(w[3]) as f64,
+                1 => t.shapes[w[1] as usize].sd(p),
+                2 => reg[w[1] as usize].min(reg[w[2] as usize]),
+                3 => reg[w[1] as usize].max(reg[w[2] as usize]),
+                4 => -reg[w[1] as usize],
+                _ => isc_field::solid::extrude(reg[w[1] as usize], reg[w[2] as usize]),
+            };
+            reg[dst] = v;
+            last = dst;
+        }
+        reg[last]
+    }
+
+    #[test]
+    fn packed_tapes_read_as_the_tape() {
+        for src in [include_str!("../../../tests/fixtures/bracket.csg"), include_str!("../../../tests/fixtures/holes-1000.csg")] {
+            let s = isc_field::read(src, &Default::default()).unwrap().solid;
+            let t = Tape::new(&s);
+            let b = s.bounds();
+            let mut sc = Scratch::default();
+            let mut regs = Vec::new();
+            let mut packed = 0;
+            // Tapes made for boxes of three sizes across the model, as the cache makes them.
+            for (k, side) in [b.size().max_comp() / 8.0, b.size().max_comp() / 32.0, b.size().max_comp() / 128.0].into_iter().enumerate() {
+                for i in 0..200 {
+                    let f = |j: u64| ((i as u64 * 2654435761 + j * 40503 + k as u64 * 977) % 1000) as f64 / 1000.0;
+                    let c = b.min + V3::new(f(1) * b.size().x, f(2) * b.size().y, f(3) * b.size().z);
+                    let Special::Ops(ops) = t.specialize(&t.ops, c, side, side * 0.2, &mut sc) else { continue };
+                    let Some(prog) = pack_tape(&ops) else { continue };
+                    packed += 1;
+                    for j in 0..8 {
+                        let p = c + V3::new(f(10 + j) - 0.5, f(20 + j) - 0.5, f(30 + j) - 0.5) * side;
+                        let (want, got) = (t.eval_ops(&ops, p, &mut regs), run(&t, &prog, p));
+                        assert!(want == got || (want - got).abs() <= 1e-9 * want.abs().max(1.0), "at {p:?}: tape {want}, packed {got}");
+                    }
+                }
+            }
+            if let Some(prog) = pack_tape(&t.ops) {
+                assert_eq!(run(&t, &prog, b.center()), t.eval(b.center()));
+            }
+            assert!(packed > 100, "only {packed} tapes packed");
+        }
     }
 }

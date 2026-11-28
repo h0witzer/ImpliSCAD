@@ -367,6 +367,82 @@ precision on the full model, exact zeros by the zero rule (M0).
    grazing view's cost is rays running along the plate's top face cell by cell (its nodes
    on a grid layer, stored a step inside, make every cell along it a candidate); that is
    what any marcher pays looking along a surface.
+   *Hits finished on the exact field, 2026-11-28.* Level boxes are nested with hard faces, and
+   on either side of one the cell doubles: edges rounded by a different fraction, the light
+   read from a different cache, so a level's edge was seen (six at once inside the plate's
+   holes near the eye; switch 256 colors pixels by level). Fading would only have blurred
+   it. Now the bake keeps each brick's tape for the caster (`store::Pool`: a header a slot,
+   chunks of 16, 32 and 64 instructions in proportion to how many tapes are that long), and
+   the caster finishes every hit on it (`refine` in caster.wgsl, the interpreter shared
+   from field.wgsl): within a cell and a half either way along the ray, inside the region
+   the tape is exact in, the first change of sign in six steps (a ray clipping an edge goes
+   in and out again within it), values clamped to the window (beyond it only their sign is
+   right), the zero by false position (Illinois), kept only where the exact field there
+   reads within a thousandth of a cell of zero, and lit by the exact field's gradient.
+   Every level then draws the same surface with the same light, the coarsest's holes
+   included (switch 1024 shows hits left as the cache had them). Tapes are given registers
+   when packed (`bake::pack_tape`), each value's freed after its last use, so the
+   interpreters need 16 rather than a register a instruction: with 64 the whole caster ran
+   a third slower, refining or not. Measured with `view --check`: p99 along the ray 0.0201
+   to 0.0000 mm on the plate at 12x looking down, 0.0007 to 0.0001 on the bracket, 0.39 to
+   0.0005 grazing; the farthest a hit lies in air 0.0001 mm or less; rays the cache sends
+   past a rim it rounded still pass it (the same counts). Cost a frame against the commit
+   before, run alternately (this GPU's clocks wander a few ms between runs): about 2 to 5 ms
+   at the deep zooms (15 to 25 %), 3 ms on the whole plate. On the way: first tapes were
+   kept only to 32 instructions, so the coarsest level's hole walls (tapes of 33 to 64)
+   were never refined, and that level is what shows while a view sharpens; and eight steps
+   of false position on unclamped values left a few hits up to four cells in air, which the
+   check caught.
+   Rims stayed wrong after that: a ray the cache sends past an edge it rounded never asked
+   the exact field there, and patching the misses afterwards (asking the first and last
+   cells the ray passed near, sphere tracing them) still left hundreds of rays through
+   material and specks at near rims and hole bottoms.
+   *Cache or exact field, cell by cell, 2026-11-28* (replacing the finishing above). The
+   bake now also measures, at each cell's center where either surface may cross (stored
+   corners of both signs, or the exact field within half the diagonal; a cell wholly to one
+   side has corners cut at the clamp and would read as wrong where nothing is drawn), how
+   far the trilinear value of the stored corners is from the exact field. It keeps a class a
+   cell, two bits (at most a 32nd of a cell, an 8th, a half, more), twice: as read, and
+   widened to the largest among the cell's neighbors (a rim's error is largest at the edge,
+   which may pass near a corner and far from the center). Both follow the values in the slot
+   (cache.rs `WORDS`, 365 words to 429), and the brick's worst goes in bits 24 to 29 of its
+   map entry. The caster marches a brick with any error with the exact field at hand
+   (`march`): a cell is traced on its tape (`trace_exact`: sphere traced, each step at least
+   half a pixel, the crossing by false position, the normal the exact gradient) where its own
+   class allows more than half a pixel at its distance (`ERR_PX`: the cache's hit would be
+   visibly off); and where the cache finds no hit but the ray itself (the least of the cubic
+   along it, not the cell's least corner) comes within the widened bound of zero and its
+   path through the cell is longer than half a pixel (it may clip surface the cache rounded
+   away; whatever it misses lies in the cell). Cells whose corners all read more than the
+   bound cannot hold the exact surface and are skipped, bricks the cache reads as all above
+   zero included. Everything else is the cache's. `refine`, `finish` and the near-miss
+   records are gone; switch 512 keeps to the cache, 1024 tints exact hits, 2048 colors hits
+   by their brick's error, 4096 traces every cell. The check now counts a ray as through
+   material only where the stretch it misses is longer than half a pixel there (thinner
+   cannot be seen, and the caster may step over it).
+   Measured, `view --check` (rays through material, p99 along the ray), cache alone against
+   this: plate at 6x grazing 0 / 0.39 mm to 0 / 0.001; at 12x looking down 878 / 0.020 to
+   3 / 0.003; at 25x into the holes 605 / 0.001 to 2 / 0.0006; whole plate 0 / 3.2 to 0 /
+   0.10; bracket 22 / 0.0007 to 0 / 0.0007; bracket at 8x 5 / 0.0002 to 0 / 0.0002. Frames,
+   the same run, cache alone to this: 43.3 to 165.7 ms grazing, 23.3 to 42.1 and 27.7 to
+   40.8 deep, 4.5 to 34.6 on the whole plate, 5.7 to 9.9 bracket, 23.0 to 37.6 bracket at 8x
+   (this GPU was in a slow spell: the cache alone ran 2.8 ms on the whole plate earlier).
+   The bake: 0.23 to 0.31 s on the plate at 12x. On the way: one error for the whole brick
+   traced its flat cells as well as its rims (as costly as tracing everything); a class from
+   the center alone, unwidened, let 61 rays through; the cell's least corner as the test
+   traced every cell a grazing ray passed over; a quarter-pixel allowance cost ten times
+   the cache on the whole plate, and half a pixel without the miss test left specks.
+   *Taken out of the caster the same day.* Tried in the window, rims showed a ragged fringe
+   (cells traced sharp beside cells drawn from the cache with its bevel) and the frame rate
+   collapsed while a view moved or sharpened: on the coarsest level alone (switch 8) a frame
+   was 6 to 7 ms on the cache and 156 to 212 ms with this, its cells being several pixels
+   wide so nearly every rim cell was traced. The timings above were all of sharpened views
+   and hid it. The caster draws from the cache alone again (cache-only after the removal:
+   coarsest level 4 to 9 ms, sharpened 5 to 28 ms on the six views). The bake still measures
+   the error and keeps both classes and the brick's worst (switch 2048 shows it), for the
+   next step: a brick whose error is more than half a pixel at its distance asks for the
+   next finer level, so rims come out sharp from one consistent cache and the cost is in
+   the bake, not in every frame.
 6. **Later, measured first:** a 3D texture atlas so the march samples in hardware with the
    exact in-cell solve only in the last cell; a depth buffer out.
 

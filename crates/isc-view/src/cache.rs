@@ -36,8 +36,15 @@ use crate::source::FieldSource;
 pub const B: i64 = 8;
 pub const NB: i64 = B + 1;
 pub const NODES: usize = (NB * NB * NB) as usize;
-/// 32-bit words to a brick's values: 9 x 9 x 9 of them, two to a word.
-pub const WORDS: usize = 365;
+/// 32-bit words to a brick's slot: its 9 x 9 x 9 values, two to a word (VALUE_WORDS), then
+/// how far each of its 512 cells strays from the exact field, two bits a cell (0: at most a
+/// 32nd of a cell, 1: an 8th, 2: half, 3: more), as read at the cell's center (32 words),
+/// then the same widened to the largest among the cell and its neighbors (32 words; a rim's
+/// error is largest at the edge, which may pass near a corner). bake.wgsl measures them, the
+/// caster reads them to choose between the cache and the exact field; 0 where a brick is
+/// read on the CPU.
+pub const WORDS: usize = 429;
+pub const VALUE_WORDS: usize = 365;
 /// Brick map entries with no values.
 pub const AIR: u32 = u32::MAX;
 pub const SOLID: u32 = u32::MAX - 1;
@@ -48,6 +55,11 @@ pub const ABSENT: u32 = u32::MAX - 2;
 /// value is never below its least node, so no ray meets the surface in it, and the caster
 /// crosses it as air (reading its values only for the normals of hits beside it).
 pub const POSITIVE: u32 = 1 << 30;
+/// A map entry with values: its atlas slot is its low 24 bits; bits 24 to 29 say how far
+/// the brick's cached surface strays from the exact one, in 64ths of a cell (the caster
+/// traces the brick on the exact field where that is visible); bit 30 is `POSITIVE`.
+pub const SLOT_MASK: u32 = 0x00ff_ffff;
+pub const ERROR_SHIFT: u32 = 24;
 
 /// Whether every node of these packed words is above zero (no 16-bit value has its sign
 /// bit set; the last word's unused half is zero).
@@ -90,7 +102,7 @@ impl Level {
         if e >= SKIP {
             return None;
         }
-        let w = self.atlas[(e & !POSITIVE) as usize * WORDS + n / 2];
+        let w = self.atlas[(e & SLOT_MASK) as usize * WORDS + n / 2];
         let q = (if n.is_multiple_of(2) { w & 0xffff } else { w >> 16 }) as u16 as i16;
         Some(q as f64 / 32767.0 * clamp_of(self.h))
     }
@@ -434,7 +446,7 @@ self.stored(t, ops, p, clamp, regs)
             };
             // On the GPU where there is one and the brick's tape fits it.
             let gpu: Vec<usize> = match self.src.gpu_bake() {
-                Some(_) => (0..todo.len()).filter(|&i| tapes[&todo[i]].len() <= crate::bake::MAX_OPS).collect(),
+                Some(_) => (0..todo.len()).filter(|&i| crate::bake::pack_tape(&tapes[&todo[i]]).is_some()).collect(),
                 None => Vec::new(),
             };
             let mut got: Vec<Option<Brick>> = vec![None; todo.len()];
