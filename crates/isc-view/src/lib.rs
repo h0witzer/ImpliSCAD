@@ -32,9 +32,9 @@ pub struct Shot {
 }
 
 /// One frame offscreen: the levels for the view baked, then drawn.
-pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), gpu_reads: bool) -> Result<Shot, String> {
+pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), kernel: bool) -> Result<Shot, String> {
     let (device, queue, adapter) = gpu::headless()?;
-    let cache = Cache::new(Model::new(solid, gpu_reads));
+    let cache = Cache::new(Model::new(solid, kernel));
     let b = cache.bounds();
     if b.is_empty() {
         return Err("the model is empty".into());
@@ -46,6 +46,10 @@ pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), gpu_reads: bo
     let bake = t.elapsed().as_secs_f64();
     let bricks: usize = levels.iter().map(|l| l.0.bricks_with_values()).sum();
     let nodes: usize = levels.iter().map(|l| l.1.nodes).sum();
+    let read: usize = levels.iter().map(|l| l.1.bricks_read).sum();
+    let ops: usize = levels.iter().map(|l| l.1.brick_ops).sum();
+    let ops_max = levels.iter().map(|l| l.1.brick_ops_max).max().unwrap_or(0);
+    let tapes = if ops > 0 { format!(" from tapes of {:.1} instructions a brick (at most {ops_max}; the whole model's {})", ops as f64 / read.max(1) as f64, cache.src.tape().map_or(0, |t| t.ops.len())) } else { String::new() };
     let mut r = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
     let refs: Vec<&cache::Level> = levels.iter().map(|l| &l.0).collect();
     let origin = levels.last().map_or(V3::ZERO, |l| l.0.lo);
@@ -57,7 +61,7 @@ pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), gpu_reads: bo
     let cells: Vec<String> = levels.iter().map(|l| format!("{}", l.0.h)).collect();
     let reads = cache.src.adapter.clone().unwrap_or_else(|| "the CPU".into());
     let line = format!(
-        "{adapter}: {} levels (cells {} mm{}), {bricks} bricks with values, {nodes} nodes read on {reads} in {bake:.2} s; a first frame of {w} x {h} with its setup and read back in {:.0} ms (`--bench` for frame time)",
+        "{adapter}: {} levels (cells {} mm{}), {bricks} bricks with values, {nodes} nodes read on {reads}{tapes} in {bake:.2} s; a first frame of {w} x {h} with its setup and read back in {:.0} ms (`--bench` for frame time)",
         levels.len(),
         cells.join(", "),
         if dropped > 0 { format!("; the finest {dropped} left out for GPU memory") } else { String::new() },

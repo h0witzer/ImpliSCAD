@@ -23,7 +23,9 @@
 //!   model's box, so a level placed anew meets bricks it has read before (`kept`).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use isc_tape::{Op, Scratch, Special};
 
 use isc_field::geom::{Aabb, V3};
 use rayon::prelude::*;
@@ -86,6 +88,32 @@ enum Brick {
     Air,
     Solid,
     Words(Box<[u32]>),
+}
+
+impl Brick {
+    /// The brick of these stored node values.
+    fn of(q: &[i16]) -> Brick {
+        if q.iter().all(|&x| x == 32767) {
+            Brick::Air
+        } else if q.iter().all(|&x| x == -32767) {
+            Brick::Solid
+        } else {
+            let mut w = vec![0u32; WORDS].into_boxed_slice();
+            for (n, &x) in q.iter().enumerate() {
+                w[n / 2] |= (x as u16 as u32) << (16 * (n % 2));
+            }
+            Brick::Words(w)
+        }
+    }
+}
+
+/// The tape made for a box of bricks (None without a tape, or for a box decided whole).
+type BoxTape = Option<Arc<Vec<Op>>>;
+
+/// A brick's node n, from its first node and cell side.
+fn node_at(first: V3, h: f64, n: usize) -> V3 {
+    let (x, y, z) = ((n as i64) % NB, (n as i64 / NB) % NB, n as i64 / (NB * NB));
+    first + V3::new(h * x as f64, h * y as f64, h * z as f64)
 }
 
 pub fn clamp_of(h: f64) -> f64 {
@@ -195,6 +223,10 @@ pub struct Baked {
     pub bricks_read: usize,
     pub bricks_kept: usize,
     pub nodes: usize,
+    /// Instructions in the tapes the read bricks were read from, summed, and the most in
+    /// one (M2; 0 without a tape).
+    pub brick_ops: usize,
+    pub brick_ops_max: usize,
     pub seconds: f64,
 }
 
@@ -233,30 +265,45 @@ impl<S: FieldSource> Cache<S> {
             size *= 2;
         }
         let start = |k: usize| g0[k].div_euclid(size) * size - g0[k];
-        let mut boxes: Vec<[i64; 3]> = Vec::new();
+        let tape = self.src.tape();
+        let whole: BoxTape = tape.map(|t| Arc::new(t.ops.clone()));
+        let mut boxes: Vec<([i64; 3], BoxTape)> = Vec::new();
         for z in (start(2)..nb[2]).step_by(size as usize) {
             for y in (start(1)..nb[1]).step_by(size as usize) {
                 for x in (start(0)..nb[0]).step_by(size as usize) {
-                    boxes.push([x, y, z]);
+                    boxes.push(([x, y, z], whole.clone()));
                 }
             }
         }
         let mut read: Vec<[i64; 3]> = Vec::new();
+        let mut tapes: HashMap<[i64; 3], Arc<Vec<Op>>> = HashMap::new();
         while !boxes.is_empty() {
             report.boxes += boxes.len();
-            let decided: Vec<(f64, f64)> = boxes
+            // Each box of bricks [a, a + size), grown by the clamp: decided whole when its
+            // field stays beyond the clamp, and, with a tape, given the tape made for it
+            // (`isc_tape::Tape::specialize`: settled is decided, as the bound alone decides).
+            let decided: Vec<(f64, f64, BoxTape)> = boxes
                 .par_iter()
-                .map(|&a| {
-                    // The box of bricks [a, a + size), grown by the clamp.
-                    let p = first(a) - V3::new(clamp, clamp, clamp);
+                .map_init(Scratch::default, |sc, (a, ops)| {
+                    let p = first(*a) - V3::new(clamp, clamp, clamp);
                     let q = first([a[0] + size, a[1] + size, a[2] + size]) + V3::new(clamp, clamp, clamp);
                     let r = 0.5 * (q - p).len();
-                    let v = self.src.sd((p + q) * 0.5);
-                    (v - r, v + r)
+                    match (tape, ops) {
+                        (Some(t), Some(ops)) => match t.specialize(ops, (p + q) * 0.5, r, clamp, sc) {
+                            Special::Above => (f64::INFINITY, f64::INFINITY, None),
+                            Special::Below => (f64::NEG_INFINITY, f64::NEG_INFINITY, None),
+                            Special::Ops(o) => (-clamp, clamp, Some(Arc::new(o))),
+                        },
+                        _ => {
+                            let v = self.src.sd((p + q) * 0.5);
+                            (v - r, v + r, None)
+                        }
+                    }
                 })
                 .collect();
             let mut next = Vec::new();
-            for (&a, &(lo_f, hi_f)) in boxes.iter().zip(&decided) {
+            for ((a, _), (lo_f, hi_f, ops)) in boxes.iter().zip(decided) {
+                let a = *a;
                 if lo_f > clamp || hi_f < -clamp {
                     let v = if lo_f > clamp { AIR } else { SOLID };
                     for z in a[2].max(0)..(a[2] + size).min(nb[2]) {
@@ -268,12 +315,15 @@ impl<S: FieldSource> Cache<S> {
                     }
                 } else if size == 1 {
                     read.push(a);
+                    if let Some(o) = ops {
+                        tapes.insert(a, o);
+                    }
                 } else {
                     let half = size / 2;
                     for q in 0..8 {
                         let k = [a[0] + half * (q & 1), a[1] + half * ((q >> 1) & 1), a[2] + half * ((q >> 2) & 1)];
                         if (0..3).all(|i| k[i] < nb[i] && k[i] + half > 0) {
-                            next.push(k);
+                            next.push((k, ops.clone()));
                         }
                     }
                 }
@@ -305,7 +355,30 @@ impl<S: FieldSource> Cache<S> {
         // surface it holds (a level of a plate of holes is tens of thousands of bricks,
         // millions of nodes, and one batch of them all failed to allocate).
         let mut fresh: Vec<Brick> = Vec::with_capacity(todo.len());
-        for batch in todo.chunks(READ_BRICKS) {
+        if let Some(t) = tape {
+            // Each brick from its own tape, in double precision; exact zeros by the zero rule.
+            report.nodes += todo.len() * NODES;
+            for b in &todo {
+                let n = tapes.get(b).map_or(0, |o| o.len());
+                report.brick_ops += n;
+                report.brick_ops_max = report.brick_ops_max.max(n);
+            }
+            fresh = todo
+                .par_iter()
+                .map_init(Vec::new, |regs, b| {
+                    let ops = &tapes[b];
+                    let p0 = first(*b);
+                    let q: Vec<i16> = (0..NODES)
+                        .map(|n| {
+                            let p = node_at(p0, h, n);
+                            quantize(t.eval_ops(ops, p, regs), clamp, || self.src.inside(p))
+                        })
+                        .collect();
+                    Brick::of(&q)
+                })
+                .collect();
+        }
+        for batch in todo.chunks(READ_BRICKS).filter(|_| tape.is_none()) {
             let pts: Vec<V3> = batch
                 .iter()
                 .flat_map(|&b| {

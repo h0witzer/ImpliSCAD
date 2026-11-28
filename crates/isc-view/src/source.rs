@@ -22,11 +22,17 @@ pub trait FieldSource: Sync {
     fn read(&self, pts: &[V3]) -> Vec<f64> {
         pts.par_iter().map(|&p| self.sd(p)).collect()
     }
+    /// The field as a tape, when the source has one: the cache then carries a tape made
+    /// for each box down its descent and reads each brick from its own (M2).
+    fn tape(&self) -> Option<&isc_tape::Tape> {
+        None
+    }
 }
 
 /// An ImpliSCAD model: its field tree, and its generated kernel when there is a GPU.
 pub struct Model {
     pub solid: Solid,
+    tape: Option<isc_tape::Tape>,
     kernel: Option<isc_gpu::Kernel>,
     /// Below this, a value the kernel reads is read again in double precision: the kernel
     /// is single precision in the model's coordinates, and its error against the reference
@@ -36,13 +42,16 @@ pub struct Model {
 }
 
 impl Model {
-    /// The model, with its kernel compiled when `gpu` and a GPU is there.
-    pub fn new(solid: Solid, gpu: bool) -> Model {
+    /// The model, read through its tape (M2); with `kernel`, read point by point through its
+    /// generated GPU kernel instead when a GPU is there (the path before M2, kept to compare
+    /// against until M2 step 3 replaces it).
+    pub fn new(solid: Solid, kernel: bool) -> Model {
         let b = solid.bounds();
         let scale = if b.is_empty() { 1.0 } else { b.size().len().max(b.min.abs().max(b.max.abs()).len()) };
-        let kernel = if gpu { isc_gpu::Kernel::new(&solid).ok() } else { None };
+        let kernel = if kernel { isc_gpu::Kernel::new(&solid).ok() } else { None };
         let adapter = kernel.as_ref().map(|k| k.adapter.clone());
-        Model { solid, kernel, resolve: scale * 1e-6, adapter }
+        let tape = (kernel.is_none()).then(|| isc_tape::Tape::new(&solid));
+        Model { solid, tape, kernel, resolve: scale * 1e-6, adapter }
     }
 }
 
@@ -57,6 +66,10 @@ impl FieldSource for Model {
 
     fn inside(&self, p: V3) -> bool {
         self.solid.inside(p)
+    }
+
+    fn tape(&self) -> Option<&isc_tape::Tape> {
+        self.tape.as_ref()
     }
 
     fn read(&self, pts: &[V3]) -> Vec<f64> {

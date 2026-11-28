@@ -238,6 +238,17 @@ precision on the full model, exact zeros by the zero rule (M0).
    not millions, and the tapes shrink fast; it moves to the GPU, MPR style, if the
    measurement says it dominates. Measure: tape length per level on the plate and bracket;
    every brick's tape gives the full tape's clamped value at every node (test).
+   *Done 2026-11-27* (`isc_tape::Tape::specialize`; the cache's descent carries a tape per
+   box, and reads each brick from its own, on the CPU until step 3). Inside every region of
+   the tests the specialized tape gives the full tape's clamped value to the bit, and
+   settled regions are wholly on their side. The plate's 4,002 instructions come down to
+   7.2 a brick zoomed 6x (5.1 zoomed 20x, at most 38); the bracket's 42 to 5.3 (3.6 zoomed
+   8x). The same bricks are decided whole as before, and `view --check` gives the same
+   figures on the plate zoomed 6x and the bracket at 1x and 8x as the path before. Bakes
+   (1200 x 800, the path before in brackets, the GPU kernel reading every node): the plate
+   0.33 s (0.90), zoomed 6x 0.87 s (5.43), zoomed 20x 1.37 s (9.46); the bracket 0.47 s
+   (0.79), zoomed 8x 1.59 s (2.91). That is on the CPU, in double precision, with no GPU;
+   step 3 moves the brick reading to the GPU.
 3. **Bricks on the GPU, written in place.** One fixed WGSL interpreter (no per-model
    compile): a workgroup per brick, its threads over the nodes, all reading the brick's
    tape in step. It runs on the renderer's device and writes straight into the atlas; slots

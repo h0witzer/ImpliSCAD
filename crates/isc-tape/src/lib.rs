@@ -22,10 +22,14 @@
 //! slower than `Solid::sd`, which skips far operands through the box trees; its job is
 //! to be the reference the specialized tapes and the GPU interpreter are tested against.
 
+mod special;
+
+pub use special::{Scratch, Special};
+
 use std::sync::Arc;
 
 use isc_field::geom::{Aabb, Affine, Affine2, V2, V3};
-use isc_field::solid::{extrude, Polyhedron, Shape2, Solid, Union};
+use isc_field::solid::{Polyhedron, Shape2, Solid, Union};
 
 /// An instruction: its operands are earlier instructions' numbers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,19 +120,7 @@ impl Tape {
 
     /// The value at p, every instruction read. `regs` is scratch, reused across calls.
     pub fn eval_with(&self, p: V3, regs: &mut Vec<f64>) -> f64 {
-        regs.clear();
-        for op in &self.ops {
-            let v = match *op {
-                Op::Const(c) => c,
-                Op::Shape(k) => self.shapes[k as usize].sd(p),
-                Op::Min(a, b) => regs[a as usize].min(regs[b as usize]),
-                Op::Max(a, b) => regs[a as usize].max(regs[b as usize]),
-                Op::Neg(a) => -regs[a as usize],
-                Op::Extrude(d, w) => extrude(regs[d as usize], regs[w as usize]),
-            };
-            regs.push(v);
-        }
-        regs.last().copied().unwrap_or(f64::INFINITY)
+        self.eval_ops(&self.ops, p, regs)
     }
 
     pub fn eval(&self, p: V3) -> f64 {

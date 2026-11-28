@@ -661,6 +661,7 @@ dependencies = [
  "isc-field",
  "isc-gpu",
  "isc-render",
+ "isc-tape",
  "pollster",
  "rayon",
  "wgpu",
