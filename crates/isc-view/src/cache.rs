@@ -44,6 +44,16 @@ pub const SOLID: u32 = u32::MAX - 1;
 /// A brick the level does not have yet (`store`): the caster reads the next coarser level
 /// there.
 pub const ABSENT: u32 = u32::MAX - 2;
+/// Set on a map entry with values (a slot) whose nodes are all above zero: its trilinear
+/// value is never below its least node, so no ray meets the surface in it, and the caster
+/// crosses it as air (reading its values only for the normals of hits beside it).
+pub const POSITIVE: u32 = 1 << 30;
+
+/// Whether every node of these packed words is above zero (no 16-bit value has its sign
+/// bit set; the last word's unused half is zero).
+pub fn positive(words: &[u32]) -> bool {
+    words.iter().all(|w| w & 0x8000_8000 == 0)
+}
 /// Air with `SKIP | k`: the nearest brick that is not air is k bricks off (Chebyshev,
 /// 2 <= k <= 255), so the k - 1 bricks all round are air and a ray can cross them at once.
 pub const SKIP: u32 = 0xffff_0000;
@@ -80,7 +90,7 @@ impl Level {
         if e >= SKIP {
             return None;
         }
-        let w = self.atlas[e as usize * WORDS + n / 2];
+        let w = self.atlas[(e & !POSITIVE) as usize * WORDS + n / 2];
         let q = (if n.is_multiple_of(2) { w & 0xffff } else { w >> 16 }) as u16 as i16;
         Some(q as f64 / 32767.0 * clamp_of(self.h))
     }
@@ -526,7 +536,11 @@ self.stored(t, ops, p, clamp, regs)
                 Brick::Words(w) => {
                     let slot = (atlas.len() / WORDS) as u32;
                     atlas.extend_from_slice(w);
-                    slot
+                    if positive(w) {
+                        slot | POSITIVE
+                    } else {
+                        slot
+                    }
                 }
             };
         }

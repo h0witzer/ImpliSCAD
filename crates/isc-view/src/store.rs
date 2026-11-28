@@ -35,8 +35,8 @@ use isc_field::Solid;
 use isc_tape::Op;
 use rayon::prelude::*;
 
-use crate::bake::{GpuBake, BATCH, MAX_OPS, NOT_AIR, NOT_SOLID};
-use crate::cache::{clamp_of, levels_for, node_at, skips, Brick, Cache, ABSENT, AIR, B, LEVEL_BRICKS, MAX_LEVELS, NODES, SKIP, SOLID, WORDS};
+use crate::bake::{GpuBake, BATCH, MAX_OPS, NOT_AIR, NOT_POSITIVE, NOT_SOLID};
+use crate::cache::{clamp_of, levels_for, node_at, positive, skips, Brick, Cache, ABSENT, AIR, B, LEVEL_BRICKS, MAX_LEVELS, NODES, POSITIVE, SKIP, SOLID, WORDS};
 use crate::source::{FieldSource, Model, Read};
 
 /// Bricks a step bakes: a few milliseconds of GPU time, so frames keep coming while a view
@@ -48,6 +48,7 @@ pub const REGION: usize = (LEVEL_BRICKS * LEVEL_BRICKS * LEVEL_BRICKS) as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Res {
+    /// The map entry: a slot, with `POSITIVE` where every node is above zero.
     Slot(u32),
     Air,
     Solid,
@@ -630,8 +631,8 @@ impl Store {
                 Some(gone.len()).inspect(|_| {
                     for k in &gone {
                         if let Some(Res::Slot(s)) = self.resident.remove(k) {
-                            self.owner.remove(&s);
-                            self.waiting.push((self.gen + 1, s));
+                            self.owner.remove(&(s & !POSITIVE));
+                            self.waiting.push((self.gen + 1, s & !POSITIVE));
                         }
                     }
                 })
@@ -700,7 +701,10 @@ impl Store {
         let (placed, shown) = (&self.placed, &self.shown);
         let holds = |g0: [i64; 3], nb: [i64; 3], map: &[u32], key: &Key, s: u32| {
             let bk = [key.1[0] - g0[0], key.1[1] - g0[1], key.1[2] - g0[2]];
-            (0..3).all(|i| bk[i] >= 0 && bk[i] < nb[i]) && map[(bk[0] + nb[0] * (bk[1] + nb[1] * bk[2])) as usize] == s
+            (0..3).all(|i| bk[i] >= 0 && bk[i] < nb[i]) && {
+                let m = map[(bk[0] + nb[0] * (bk[1] + nb[1] * bk[2])) as usize];
+                m < SKIP && m & !POSITIVE == s
+            }
         };
         // Bricks the versions being baked use, and those on screen (maybe older placements).
         let used = |key: &Key, s: u32| {
@@ -774,7 +778,7 @@ impl Store {
             self.bake.patch(&self.atlas, &patches);
             for (j, &i) in gpu.iter().enumerate() {
                 let f = placed.flags[j];
-                done.push((i, if f & NOT_AIR == 0 { Res::Air } else if f & NOT_SOLID == 0 { Res::Solid } else { Res::Slot(slots[i]) }));
+                done.push((i, if f & NOT_AIR == 0 { Res::Air } else if f & NOT_SOLID == 0 { Res::Solid } else if f & NOT_POSITIVE == 0 { Res::Slot(slots[i] | POSITIVE) } else { Res::Slot(slots[i]) }));
             }
         }
         if !cpu.is_empty() {
@@ -794,7 +798,7 @@ impl Store {
                         Brick::Solid => Res::Solid,
                         Brick::Words(w) => {
                             self.bake.write(&self.atlas, slots[i], &w);
-                            Res::Slot(slots[i])
+                            Res::Slot(if positive(&w) { slots[i] | POSITIVE } else { slots[i] })
                         }
                     },
                 ));
@@ -808,7 +812,7 @@ impl Store {
             let idx = p.at(bk);
             p.map[idx] = match r {
                 Res::Slot(s) => {
-                    self.owner.insert(s, key);
+                    self.owner.insert(s & !POSITIVE, key);
                     s
                 }
                 Res::Air => {
@@ -859,7 +863,7 @@ impl Store {
     pub fn words(&self, key: (i32, [i64; 3])) -> Option<Vec<u32>> {
         let Some(Res::Slot(s)) = self.resident.get(&key) else { return None };
         let bytes = (WORDS * 4) as u64;
-        let raw = crate::bake::read_range(&self.device, &self.queue, &self.atlas, *s as u64 * bytes, bytes).ok()?;
+        let raw = crate::bake::read_range(&self.device, &self.queue, &self.atlas, (*s & !POSITIVE) as u64 * bytes, bytes).ok()?;
         Some(bytemuck::cast_slice::<u8, u32>(&raw).to_vec())
     }
 

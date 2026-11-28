@@ -351,6 +351,22 @@ precision on the full model, exact zeros by the zero rule (M0).
    s; the pivot's clipmaps bake nothing on a turn, the price of detail following the eye.
    The map is still built whole for a placement (a parallel copy from the chunks); indexing
    it by wraparound, as clipmaps do, is the next step if that shows.
+   *Frame time, 2026-11-28.* Measured stage by stage in one run (`view --shot --bench-flags`,
+   each switch in turn, the least of five rounds: this integrated GPU's clocks wander by
+   more than most changes save, so runs in separate processes misled twice), and with a
+   picture of each ray's work (switch 32: bricks, level pieces, cells). On the plate grazing
+   at 6x, the plate at 12x looking down, and the bracket at 8x, against 38.9, 21.7 and 22.7
+   ms a frame: (1) the per-ray arrays of each level's entry and exit, indexed in loops, were
+   kept in slow memory; working them out again from the level table where needed took 25,
+   15 and 10 % off, and the smaller shader more besides (24.4, 14.8 and 15.0 ms). (2) The
+   root of the cubic in a cell, twenty halvings, became ten and the line through the
+   bracket's ends, the same hits to the check: 22.8, 13.0 and 12.8 ms. (3) Bricks whose
+   nodes are all above zero are crossed as air (`POSITIVE` on the map entry; no hit can
+   be in them): 3 to 10 %. Tried and dropped: testing the trilinear's least over the box a
+   ray's piece of a cell spans before the cubic, which cost more than it saved. The
+   grazing view's cost is rays running along the plate's top face cell by cell (its nodes
+   on a grid layer, stored a step inside, make every cell along it a candidate); that is
+   what any marcher pays looking along a surface.
 6. **Later, measured first:** a 3D texture atlas so the march samples in hardware with the
    exact in-cell solve only in the last cell; a depth buffer out.
 

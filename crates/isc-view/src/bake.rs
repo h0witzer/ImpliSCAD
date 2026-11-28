@@ -19,6 +19,8 @@ pub const BATCH: usize = 16384;
 pub const NOT_AIR: u32 = 1;
 pub const NOT_SOLID: u32 = 2;
 pub const RECHECKS: u32 = 4;
+/// A node at or below zero (or left to the CPU).
+pub const NOT_POSITIVE: u32 = 8;
 /// A node the GPU leaves to the CPU.
 pub const RECHECK: u16 = 0x8000;
 /// What the kernel reads for an infinite constant.

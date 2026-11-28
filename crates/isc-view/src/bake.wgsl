@@ -253,6 +253,8 @@ fn seen_bits(q: u32) -> u32 {
     if (q != 0x7fffu) { b |= 1u; }
     if (q != 0x8001u) { b |= 2u; }
     if (q == 0x8000u) { b |= 4u; }
+    // At or below zero, or left to the CPU (which may make it so).
+    if ((q & 0x8000u) != 0u) { b |= 8u; }
     return b;
 }
 

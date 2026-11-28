@@ -137,6 +137,8 @@ pub struct Renderer {
     /// The most bytes the brick atlas may take on the GPU: 256 MB, or less where the
     /// device allows less (an integrated GPU shares memory with everything else).
     budget: u64,
+    /// The caster's stage switches (`View.flags`), when set; else ISC_CASTER_FLAGS.
+    pub flags: Option<u32>,
 }
 
 impl Renderer {
@@ -187,7 +189,7 @@ impl Renderer {
         let (map, atlas) = (empty("brick map"), empty("brick atlas"));
         let bind = Self::bind(&device, &layout, [&view, &levels, &map, &atlas]);
         queue.write_buffer(&levels, 0, bytemuck::bytes_of(&LevelsU::zeroed()));
-        Renderer { device, queue, layout, pipeline, pick, view, levels, map, atlas, bind, origin: V3::ZERO, budget }
+        Renderer { device, queue, layout, pipeline, pick, view, levels, map, atlas, bind, origin: V3::ZERO, budget, flags: None }
     }
 
     fn bind(dev: &wgpu::Device, layout: &wgpu::BindGroupLayout, b: [&wgpu::Buffer; 4]) -> wgpu::BindGroup {
@@ -302,7 +304,7 @@ impl Renderer {
             eye: f4(cam.eye() - self.origin, 0.0),
             light: f4(light, 0.0),
             base: [0.56, 0.64, 0.74, 1.0],
-            flags: [std::env::var("ISC_CASTER_FLAGS").ok().and_then(|v| v.parse().ok()).unwrap_or(0), 0, 0, 0],
+            flags: [self.flags.unwrap_or_else(|| std::env::var("ISC_CASTER_FLAGS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)), 0, 0, 0],
         };
         self.queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&v));
     }

@@ -35,7 +35,9 @@ struct View {
     base: vec4<f32>,
     // x: switches for measuring the caster, stage by stage (0 in use; see `Renderer::bench`):
     // 1 flat light (no smooth normal), 2 no hit search, 4 no in-cell solve, 8 the coarsest
-    // level alone, 16 the finest level alone.
+    // level alone, 16 the finest level alone, 32 a picture of the work each ray does (red
+    // bricks stepped, green level pieces, blue cells marched), 256 each pixel colored by the
+    // level that drew it.
     flags: vec4<u32>,
 };
 
@@ -65,6 +67,8 @@ const SOLID: u32 = 0xfffffffeu;
 // A brick this level does not have (not baked yet, or left to another level): the ray
 // reads the next coarser level there.
 const ABSENT: u32 = 0xfffffffdu;
+// Set on a slot whose nodes are all above zero (no hit in it): crossed as air.
+const POSITIVE: u32 = 0x40000000u;
 const SKIP: u32 = 0xffff0000u;
 const WORDS: u32 = 365u;
 const BIG: f32 = 1e30;
@@ -75,6 +79,9 @@ const FACET_PX: f32 = 3.0;
 const SMOOTH_PX: f32 = 16.0;
 
 // The brick of the last hit `walk` returned: its slot (AIR for none) and first node.
+var<private> dbg_bricks: u32;
+var<private> dbg_pieces: u32;
+var<private> dbg_cells: u32;
 var<private> hit_slot: u32;
 var<private> hit_base: vec3<f32>;
 // Where `walk` met an ABSENT brick: the span [absent_from, absent_to] along the ray.
@@ -97,7 +104,7 @@ fn vs(@builtin(vertex_index) i: u32) -> VOut {
 }
 
 fn value(slot: u32, n: u32) -> f32 {
-    let pair = unpack2x16snorm(atlas[slot * WORDS + n / 2u]);
+    let pair = unpack2x16snorm(atlas[(slot & ~POSITIVE) * WORDS + n / 2u]);
     return select(pair.x, pair.y, (n & 1u) == 1u);
 }
 
@@ -193,15 +200,17 @@ fn cell_hit(a: vec4<f32>, b: vec4<f32>, q0: vec3<f32>, dq: vec3<f32>) -> f32 {
     return r;
 }
 
-// The first zero of the cubic c in the span [lo, hi] where it is positive at lo, by
-// bisection, when it is not positive at hi; else -1.
+// The first zero of the cubic c in the span [lo, hi] where it is positive at lo, when it
+// is not positive at hi; else -1. The span is monotone: ten halvings bracket the zero to a
+// thousandth of the span, and the line through the bracket's ends finds it to about a
+// millionth (the cubic is smooth, its error the square of the bracket).
 fn span_root(c: vec4<f32>, lo_in: f32, hi_in: f32) -> f32 {
     if (hi_in <= lo_in || cubic(c, hi_in) > 0.0) {
         return -1.0;
     }
     var lo = lo_in;
     var hi = hi_in;
-    for (var it = 0; it < 20; it++) {
+    for (var it = 0; it < 10; it++) {
         let m = 0.5 * (lo + hi);
         if (cubic(c, m) > 0.0) {
             lo = m;
@@ -209,7 +218,9 @@ fn span_root(c: vec4<f32>, lo_in: f32, hi_in: f32) -> f32 {
             hi = m;
         }
     }
-    return 0.5 * (lo + hi);
+    let fl = cubic(c, lo);
+    let fh = cubic(c, hi);
+    return clamp(lo + (hi - lo) * fl / max(fl - fh, 1e-30), lo, hi);
 }
 
 // Within the brick `slot` whose first node is `base`, cells of side h, the first hit along
@@ -222,6 +233,7 @@ fn march(slot: u32, base: vec3<f32>, h: f32, o: vec3<f32>, d: vec3<f32>, inv: ve
     let tdelta = abs(h * inv);
     var t = t_in;
     for (var s = 0u; s < 32u; s++) {
+        dbg_cells += 1u;
         let tc = min(min(tmax.x, tmax.y), tmax.z);
         let te = min(tc, t_out);
         let n0 = u32(c.x) + 9u * (u32(c.y) + 9u * u32(c.z));
@@ -296,6 +308,7 @@ fn walk(k: u32, o: vec3<f32>, d: vec3<f32>, inv: vec3<f32>, t0: f32, t1: f32) ->
             tmax = (lv.lo.xyz + (vec3<f32>(cell) + select(vec3<f32>(0.0), vec3<f32>(1.0), d > vec3<f32>(0.0))) * side - o) * inv;
             fresh = false;
         }
+        dbg_bricks += 1u;
         let entry = entry_at(lv, cell);
         let t_out = min(min(min(tmax.x, tmax.y), tmax.z), t1);
         if (entry == ABSENT) {
@@ -317,7 +330,7 @@ fn walk(k: u32, o: vec3<f32>, d: vec3<f32>, inv: vec3<f32>, t0: f32, t1: f32) ->
         if (entry == SOLID) {
             hit_slot = AIR;
             return vec4<f32>(t, -d);
-        } else if (entry != AIR) {
+        } else if (entry != AIR && (entry & POSITIVE) == 0u) {
             let base = lv.lo.xyz + vec3<f32>(cell) * side;
             let r = march(entry, base, h, o, d, inv, t, t_out);
             if (r.x >= 0.0) {
@@ -361,6 +374,16 @@ struct Hit {
     k: u32,
 };
 
+// Where the ray is in level i: (enter, leave), (BIG, -BIG) where it misses the level or the
+// stage switches leave it out. Worked out again where needed rather than kept in arrays
+// (an array indexed by a loop is kept in slow memory on many GPUs).
+fn span(i: u32, o: vec3<f32>, inv: vec3<f32>, only: u32) -> vec2<f32> {
+    let lv = L.level[i];
+    let s = slab(o, inv, lv.lo.xyz, lv.lo.xyz + vec3<f32>(lv.dims.xyz) * 8.0 * lv.lo.w);
+    let ok = s.x <= s.y && s.y >= 0.0 && (only == 0xffffffffu || only == i);
+    return select(vec2<f32>(BIG, -BIG), vec2<f32>(max(s.x, 0.0), s.y), ok);
+}
+
 fn trace_ray(ndc: vec2<f32>) -> Hit {
     let o = V.eye.xyz;
     let d = normalize(V.fwd.xyz + ndc.x * V.right.xyz + ndc.y * V.up.xyz);
@@ -377,32 +400,28 @@ fn trace_ray(ndc: vec2<f32>) -> Hit {
     if ((V.flags.x & 2u) != 0u) {
         n = 0u;
     }
-    // Where the ray is in each level.
-    var enter: array<f32, 16>;
-    var leave: array<f32, 16>;
     var t = BIG;
     for (var i = 0u; i < n; i++) {
-        let lv = L.level[i];
-        let s = slab(o, inv, lv.lo.xyz, lv.lo.xyz + vec3<f32>(lv.dims.xyz) * 8.0 * lv.lo.w);
-        let ok = s.x <= s.y && s.y >= 0.0 && (only == 0xffffffffu || only == i);
-        enter[i] = select(BIG, max(s.x, 0.0), ok);
-        leave[i] = select(-BIG, s.y, ok);
-        t = min(t, enter[i]);
+        t = min(t, span(i, o, inv, only).x);
     }
     // Levels finer than `floor_k` are passed over until `floor_t`: a finer level lacked the
     // brick there (ABSENT).
     var floor_k = 0u;
     var floor_t = -BIG;
     for (var piece = 0u; piece < 128u && t < BIG; piece++) {
+        dbg_pieces += 1u;
         let past = t + max(abs(t), 1.0) * 1e-6;
         if (past >= floor_t) {
             floor_k = 0u;
         }
-        // The finest level allowed holding the ray just past t.
+        // The finest level allowed holding the ray just past t, and where it ends.
         var k = n;
+        var t1 = BIG;
         for (var i = floor_k; i < n; i++) {
-            if (enter[i] <= past && past < leave[i]) {
+            let sp = span(i, o, inv, only);
+            if (sp.x <= past && past < sp.y) {
                 k = i;
+                t1 = sp.y;
                 break;
             }
         }
@@ -411,8 +430,9 @@ fn trace_ray(ndc: vec2<f32>) -> Hit {
             // are allowed again.
             var next = BIG;
             for (var i = 0u; i < n; i++) {
-                if (enter[i] > past) {
-                    next = min(next, enter[i]);
+                let e = span(i, o, inv, only).x;
+                if (e > past) {
+                    next = min(next, e);
                 }
             }
             if (floor_k > 0u) {
@@ -423,10 +443,10 @@ fn trace_ray(ndc: vec2<f32>) -> Hit {
         }
         // The piece ends where level k does, where a finer one begins, or where finer
         // levels are allowed again.
-        var t1 = leave[k];
         for (var i = 0u; i < k; i++) {
-            if (enter[i] > past) {
-                t1 = min(t1, enter[i]);
+            let e = span(i, o, inv, only).x;
+            if (e > past) {
+                t1 = min(t1, e);
             }
         }
         if (floor_k > 0u) {
@@ -463,6 +483,7 @@ fn trace_ray(ndc: vec2<f32>) -> Hit {
     }
     return hit;
 }
+
 
 // Level k's cached field at p, mm: (value, 1) where a brick of that level with values
 // holds p, (0, 0) where none does.
@@ -549,6 +570,16 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // The screen's height in ndc per pixel.
     let ndc_px = fwidth(i.ndc.y);
     let hit = trace_ray(i.ndc);
+    if ((V.flags.x & 256u) != 0u && hit.t >= 0.0) {
+        // Which level drew the pixel: finest red, then orange, yellow, green, cyan, blue,
+        // violet, grey; shaded so the surface still reads.
+        let pal = array<vec3<f32>, 8>(vec3<f32>(1.0, 0.2, 0.2), vec3<f32>(1.0, 0.6, 0.1), vec3<f32>(1.0, 1.0, 0.2), vec3<f32>(0.3, 0.9, 0.3), vec3<f32>(0.2, 0.9, 0.9), vec3<f32>(0.3, 0.4, 1.0), vec3<f32>(0.7, 0.3, 1.0), vec3<f32>(0.6, 0.6, 0.6));
+        let lit = 0.4 + 0.6 * max(dot(normalize(hit.n), -hit.d), 0.0);
+        return vec4<f32>(pal[min(hit.k, 7u)] * lit, 1.0);
+    }
+    if ((V.flags.x & 32u) != 0u) {
+        return vec4<f32>(f32(dbg_bricks) / 256.0, f32(dbg_pieces) / 32.0, f32(dbg_cells) / 512.0, 1.0);
+    }
     if (hit.t < 0.0) {
         let g = 0.93 - 0.05 * (i.ndc.y * 0.5 + 0.5);
         return vec4<f32>(g, g, g + 0.01, 1.0);

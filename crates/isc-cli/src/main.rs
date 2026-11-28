@@ -297,7 +297,32 @@ fn view(a: &Args) -> Result<(), String> {
     let img = isc_render::Image { width: w, height: h, rgb, steps: 0 };
     std::fs::write(&shot, img.png()).map_err(|e| format!("{shot}: {e}"))?;
     if let Some(n) = a.flag::<u32>("bench")? {
-        println!("bench: {:.1} ms a frame over {n} frames (ISC_CASTER_FLAGS={})", r.bench(w, h, n)?, std::env::var("ISC_CASTER_FLAGS").unwrap_or_else(|_| "0".into()));
+        // Five batches, the GPU's clocks warmed by the first: the least and the median (an
+        // integrated GPU's clocks wander from run to run by more than many changes save).
+        let mut runs: Vec<f64> = (0..6).map(|_| r.bench(w, h, n)).collect::<Result<_, _>>()?;
+        runs.remove(0);
+        runs.sort_by(f64::total_cmp);
+        println!("bench: {:.1} ms a frame at least, {:.1} ms median, over 5 batches of {n} frames (ISC_CASTER_FLAGS={})", runs[0], runs[2], std::env::var("ISC_CASTER_FLAGS").unwrap_or_else(|_| "0".into()));
+    }
+    if let Some(list) = a.flag::<String>("bench-flags")? {
+        // Each set of stage switches in turn, five rounds after one to warm up: the least a
+        // frame took for each, so all meet the GPU's clocks alike.
+        let sets: Vec<u32> = list.split(',').map(|x| x.trim().parse().map_err(|_| format!("--bench-flags {list}"))).collect::<Result<_, _>>()?;
+        let mut r = r;
+        let mut best = vec![f64::INFINITY; sets.len()];
+        for round in 0..6 {
+            for (i, &f) in sets.iter().enumerate() {
+                r.flags = Some(f);
+                r.set_view(&cam, w, h);
+                let ms = r.bench(w, h, 10)?;
+                if round > 0 {
+                    best[i] = best[i].min(ms);
+                }
+            }
+        }
+        let parts: Vec<String> = sets.iter().zip(&best).map(|(f, b)| format!("[{f}] {b:.1}")).collect();
+        println!("bench-flags (ms a frame, least of 5 rounds of 10): {}", parts.join(" "));
+        return Ok(());
     }
     if check {
         let b = cache.bounds();
