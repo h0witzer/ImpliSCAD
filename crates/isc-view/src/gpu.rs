@@ -7,12 +7,14 @@ use isc_field::geom::V3;
 use crate::cache::{Level, MAX_LEVELS};
 
 /// An orbiting camera: about `target`, `dist` away, at `az` degrees about +z from +x and
-/// `el` above the xy plane, with a vertical field of view of `fov` degrees.
+/// `el` above the xy plane, turned `roll` degrees about its line of sight, with a vertical
+/// field of view of `fov` degrees.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub target: V3,
     pub az: f64,
     pub el: f64,
+    pub roll: f64,
     pub dist: f64,
     pub fov: f64,
 }
@@ -20,9 +22,14 @@ pub struct Camera {
 impl Camera {
     /// A view of the whole box.
     pub fn fit(b: isc_field::Aabb) -> Camera {
-        let radius = (b.size().len() / 2.0).max(1e-6);
         let fov: f64 = 30.0;
-        Camera { target: b.center(), az: -60.0, el: 28.0, dist: radius / (fov.to_radians() / 2.0).sin() * 1.1, fov }
+        Camera { target: b.center(), az: -60.0, el: 28.0, roll: 0.0, dist: Camera::fit_dist(b, fov), fov }
+    }
+
+    /// How far a camera with this field of view stands to see the whole box.
+    pub fn fit_dist(b: isc_field::Aabb, fov: f64) -> f64 {
+        let radius = (b.size().len() / 2.0).max(1e-6);
+        radius / (fov.to_radians() / 2.0).sin() * 1.1
     }
 
     pub fn back(&self) -> V3 {
@@ -38,10 +45,13 @@ impl Camera {
     pub fn frame(&self) -> (V3, V3, V3) {
         let fwd = -self.back();
         let mut right = fwd.cross(V3::new(0.0, 0.0, 1.0)).unit();
-        if right.len() == 0.0 {
+        if right.len().is_nan() || right.len() < 0.5 {
+            // Straight down or up: x is right, as OpenSCAD's top and bottom views have it.
             right = V3::new(1.0, 0.0, 0.0);
         }
-        (fwd, right, right.cross(fwd))
+        let up = right.cross(fwd);
+        let (s, c) = self.roll.to_radians().sin_cos();
+        (fwd, right * c + up * s, up * c - right * s)
     }
 
     /// A pixel's width at the target, mm, for a view `h_px` pixels high.
@@ -370,6 +380,29 @@ impl Renderer {
     }
 
     /// What each pixel's ray meets, as (point in the model's frame, t), t = -1 for nothing.
+    /// The surface point the ray through pixel (x, y) (from the top left) of a w x h view
+    /// meets in the cache, or None where it meets nothing: one pixel drawn and read back.
+    pub fn hit_at(&self, cam: &Camera, w: u32, h: u32, x: f64, y: f64) -> Result<Option<V3>, String> {
+        let aspect = w.max(1) as f64 / h.max(1) as f64;
+        let d = cam.ray(2.0 * x / w.max(1) as f64 - 1.0, 1.0 - 2.0 * y / h.max(1) as f64, aspect);
+        let (_, right, up) = cam.frame();
+        // A view one pixel wide looking straight along that ray.
+        let v = ViewU {
+            right: f4(right * 1e-7, 0.0),
+            up: f4(up * 1e-7, 0.0),
+            fwd: f4(d, 0.0),
+            eye: f4(cam.eye() - self.origin, 0.0),
+            light: [0.0, 0.0, 1.0, 0.0],
+            base: [0.0; 4],
+            flags: [0; 4],
+        };
+        self.queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&v));
+        let raw = self.offscreen(1, 1, wgpu::TextureFormat::Rgba32Float, 16, &self.pick);
+        self.set_view(cam, w, h);
+        let px = bytemuck::pod_read_unaligned::<[f32; 4]>(&raw?[..16]);
+        Ok((px[3] >= 0.0).then(|| V3::new(px[0] as f64, px[1] as f64, px[2] as f64) + self.origin))
+    }
+
     pub fn hits(&self, w: u32, h: u32) -> Result<Vec<[f32; 4]>, String> {
         let raw = self.offscreen(w, h, wgpu::TextureFormat::Rgba32Float, 16, &self.pick)?;
         Ok(bytemuck::pod_collect_to_vec::<u8, [f32; 4]>(&raw))

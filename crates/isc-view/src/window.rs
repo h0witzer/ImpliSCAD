@@ -14,7 +14,7 @@ use isc_field::Solid;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 use crate::cache::{Cache, Level};
@@ -150,9 +150,14 @@ struct App {
     cam: Option<Camera>,
     asks: Sender<Ask>,
     back: Receiver<Back>,
-    /// The mouse: buttons held, and where it was.
+    /// The mouse: buttons held, where it was, the keys held with it, and the last left
+    /// press (for double clicks).
     held: Option<MouseButton>,
     at: Option<(f64, f64)>,
+    mods: ModifiersState,
+    pressed: Option<(Instant, (f64, f64))>,
+    /// The model's box, for view all.
+    bounds: Option<isc_field::Aabb>,
     /// The file, watched for changes.
     file: std::path::PathBuf,
     stamp: Option<SystemTime>,
@@ -170,6 +175,38 @@ impl App {
     fn ask(&self) {
         if let (Some(cam), Some(g)) = (self.cam, &self.gfx) {
             let _ = self.asks.send(Ask::View { cam, h_px: g.config.height });
+        }
+    }
+
+    /// The model's surface under the cursor at `at` (window pixels), from the cache.
+    fn surface_at(&self, at: (f64, f64)) -> Option<V3> {
+        let (g, cam) = (self.gfx.as_ref()?, self.cam.as_ref()?);
+        g.r.hit_at(cam, g.config.width, g.config.height, at.0, at.1).ok().flatten()
+    }
+
+    /// Zooms by `steps` wheel notches toward the point under the cursor, which stays
+    /// under it: the model's surface there when the ray meets it, otherwise (as OpenSCAD's
+    /// mouse-centric zoom) the point on the plane through the center facing the camera. The
+    /// eye and the center both move toward that point, so the center, and the detail baked
+    /// about it, follow what is zoomed into.
+    fn zoom_at(&mut self, steps: f64) {
+        let k = 0.9f64.powf(steps);
+        let at = self.at;
+        let hit = at.and_then(|a| self.surface_at(a));
+        let (Some(cam), Some(g)) = (self.cam.as_mut(), &self.gfx) else { return };
+        let p = hit.or_else(|| {
+            let a = at?;
+            let (w, h) = (g.config.width.max(1) as f64, g.config.height.max(1) as f64);
+            let d = cam.ray(2.0 * a.0 / w - 1.0, 1.0 - 2.0 * a.1 / h, w / h);
+            let (fwd, _, _) = cam.frame();
+            Some(cam.eye() + d * (cam.dist / d.dot(fwd).max(1e-6)))
+        });
+        match p {
+            Some(p) => {
+                cam.target = p + (cam.target - p) * k;
+                cam.dist *= k;
+            }
+            None => cam.dist *= k,
         }
     }
 
@@ -255,6 +292,7 @@ impl ApplicationHandler<()> for App {
         while let Ok(b) = self.back.try_recv() {
             match b {
                 Back::Model(bb) => {
+                    self.bounds = (!bb.is_empty()).then_some(bb);
                     if self.cam.is_none() && !bb.is_empty() {
                         self.cam = Some(Camera::fit(bb));
                     }
@@ -323,23 +361,58 @@ impl ApplicationHandler<()> for App {
                 self.moved();
             }
             WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::MouseInput { state, button, .. } => {
                 self.held = (state == ElementState::Pressed).then_some(button);
+                if state == ElementState::Pressed && button == MouseButton::Left {
+                    if let Some(at) = self.at {
+                        // OpenSCAD: a double click on the model makes the point clicked the
+                        // center the view turns about, brought to the middle of the window.
+                        let double = self.pressed.is_some_and(|(t, p)| t.elapsed() < Duration::from_millis(400) && (p.0 - at.0).hypot(p.1 - at.1) < 6.0);
+                        self.pressed = Some((Instant::now(), at));
+                        if double {
+                            if let Some(p) = self.surface_at(at) {
+                                if let Some(cam) = self.cam.as_mut() {
+                                    cam.target = p;
+                                }
+                                self.moved();
+                            }
+                        }
+                    }
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let p = (position.x, position.y);
                 if let (Some(button), Some(last), Some(cam), Some(g)) = (self.held, self.at, self.cam.as_mut(), &self.gfx) {
                     let (dx, dy) = (p.0 - last.0, p.1 - last.1);
-                    match button {
-                        MouseButton::Left => {
-                            cam.az -= dx * 0.3;
-                            cam.el = (cam.el + dy * 0.3).clamp(-89.0, 89.0);
+                    // OpenSCAD's default mouse preset (src/core/MouseConfig.h): left turns
+                    // (shift: pitch and roll), right pans, middle moves the center forward
+                    // and back, shift with right or middle zooms; ctrl adds nothing.
+                    // Turning is OpenSCAD's 0.7 degrees a (logical) pixel.
+                    let scale = g.window.scale_factor().max(1e-3);
+                    let (lx, ly) = (dx / scale, dy / scale);
+                    let h_logical = g.config.height as f64 / scale;
+                    let shift = self.mods.shift_key();
+                    match (button, shift) {
+                        (MouseButton::Left, false) => {
+                            cam.az -= lx * 0.7;
+                            cam.el = (cam.el + ly * 0.7).clamp(-90.0, 90.0);
                         }
-                        _ => {
+                        (MouseButton::Left, true) => {
+                            cam.el = (cam.el + ly * 0.7).clamp(-90.0, 90.0);
+                            cam.roll += lx * 0.7;
+                        }
+                        (MouseButton::Right, false) => {
+                            // The point under the cursor stays under it (OpenSCAD pans faster).
                             let (_, right, up) = cam.frame();
                             let px = cam.pixel(g.config.height);
                             cam.target = cam.target - right * (dx * px) + up * (dy * px);
                         }
+                        (MouseButton::Middle, false) => {
+                            let (fwd, _, _) = cam.frame();
+                            cam.target = cam.target + fwd * (ly / h_logical * 3.0 * cam.dist);
+                        }
+                        _ => cam.dist *= 0.9f64.powf(-ly * 12.0 / 120.0),
                     }
                     self.moved = Some(Instant::now());
                     g.window.request_redraw();
@@ -347,12 +420,58 @@ impl ApplicationHandler<()> for App {
                 self.at = Some(p);
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                // A wheel's notch is a step; a trackpad's two-finger scroll comes as fractions
+                // of one, and a Windows trackpad's pinch as the same with ctrl held.
                 let steps = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y as f64,
-                    MouseScrollDelta::PixelDelta(p) => p.y / 60.0,
+                    MouseScrollDelta::PixelDelta(p) => p.y / 50.0,
                 };
+                if self.mods.shift_key() {
+                    // OpenSCAD: shift and the wheel change the field of view.
+                    if let Some(cam) = self.cam.as_mut() {
+                        cam.fov = (cam.fov * 0.9f64.powf(steps)).clamp(2.0, 120.0);
+                    }
+                } else {
+                    self.zoom_at(steps);
+                }
+                self.moved();
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && self.mods.control_key() => {
+                // OpenSCAD's view menu: ctrl 4 to 9 top, bottom, left, right, front, back;
+                // ctrl 0 diagonal; ctrl shift 0 center on the origin; ctrl shift V view all;
+                // ctrl ] and [ zoom. (Shift can turn the digits into symbols: read the key.)
+                let code = match event.physical_key {
+                    winit::keyboard::PhysicalKey::Code(c) => Some(c),
+                    _ => None,
+                };
+                use winit::keyboard::KeyCode as K;
+                let shift = self.mods.shift_key();
+                let bounds = self.bounds;
                 if let Some(cam) = self.cam.as_mut() {
-                    cam.dist *= 0.85f64.powf(steps);
+                    let view = |cam: &mut Camera, az: f64, el: f64| {
+                        cam.az = az;
+                        cam.el = el;
+                        cam.roll = 0.0;
+                    };
+                    match code {
+                        Some(K::Digit4) => view(cam, -90.0, 90.0),
+                        Some(K::Digit5) => view(cam, -90.0, -90.0),
+                        Some(K::Digit6) => view(cam, 180.0, 0.0),
+                        Some(K::Digit7) => view(cam, 0.0, 0.0),
+                        Some(K::Digit8) => view(cam, -90.0, 0.0),
+                        Some(K::Digit9) => view(cam, 90.0, 0.0),
+                        Some(K::Digit0) if shift => cam.target = V3::ZERO,
+                        Some(K::Digit0) => view(cam, -60.0, 28.0),
+                        Some(K::KeyV) if shift => {
+                            if let Some(b) = bounds {
+                                cam.target = b.center();
+                                cam.dist = Camera::fit_dist(b, cam.fov);
+                            }
+                        }
+                        Some(K::BracketRight) => cam.dist *= 0.9,
+                        Some(K::BracketLeft) => cam.dist /= 0.9,
+                        _ => return,
+                    }
                 }
                 self.moved();
             }
@@ -381,6 +500,22 @@ pub fn run(file: std::path::PathBuf, load: Loader, read: crate::source::Read) ->
     std::thread::spawn(move || baker(load, read, ask_rx, back_tx, wake));
     let name = file.file_name().map_or_else(|| "model".into(), |n| n.to_string_lossy().into_owned());
     let stamp = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
-    let mut app = App { name, gfx: None, cam: None, asks: ask_tx, back: back_rx, held: None, at: None, file, stamp, next_look: Instant::now(), status: "reading".into(), moved: None };
+    let mut app = App {
+        name,
+        gfx: None,
+        cam: None,
+        asks: ask_tx,
+        back: back_rx,
+        held: None,
+        at: None,
+        mods: ModifiersState::empty(),
+        pressed: None,
+        bounds: None,
+        file,
+        stamp,
+        next_look: Instant::now(),
+        status: "reading".into(),
+        moved: None,
+    };
     el.run_app(&mut app).map_err(|e| format!("the window failed: {e}"))
 }

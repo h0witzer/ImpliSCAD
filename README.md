@@ -74,8 +74,18 @@ holes (`tests/fixtures/holes-1000.csg`):
 cached in sparse 8 x 8 x 8 bricks, in levels around the view (each twice the cell of the one
 before, cells about a pixel wide where you look), ray-cast every frame with exact hits
 inside each cell. Nothing is meshed. The cache and caster are ported from ImplicitCAM's
-`icam-sim` (`crates/isc-view`). Left drag orbits, right drag pans, the wheel zooms, F fits,
-R reloads.
+`icam-sim` (`crates/isc-view`).
+
+The mouse and keys are OpenSCAD's defaults: left drag turns (shift: pitch and roll), right
+drag pans, middle drag moves the center forward and back, shift with right or middle drag
+zooms, the wheel (or a trackpad's two-finger scroll or pinch) zooms toward the cursor, shift
+and the wheel change the field of view, and a double click makes the point clicked the
+center. Ctrl 4 to 9 give the top, bottom, left, right, front and back views, ctrl 0 the
+diagonal, ctrl shift 0 centers on the origin, ctrl shift V shows it all, ctrl ] and [ zoom.
+Where OpenSCAD zooms toward the cursor's point on a plane through the center, ImpliSCAD
+zooms toward the model's surface under the cursor when there is one, so the center, and
+the detail baked about it, follow what you zoom into. Panning keeps the point under the
+cursor under it (OpenSCAD pans faster). F fits, R reloads, Escape closes.
 
 `--check` traces every pixel's ray through the exact field as well and compares. Measured
 (900 x 600 unless noted):

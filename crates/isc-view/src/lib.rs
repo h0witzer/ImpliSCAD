@@ -159,3 +159,27 @@ pub fn check<S: FieldSource>(cache: &Cache<S>, r: &Renderer, cam: &Camera, (w, h
         airborne: results.iter().map(|r| r.5).fold(0.0, f64::max),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one-pixel pick lands on the model's surface, within a cell, and a pixel off the
+    /// model meets nothing. Skips without a GPU.
+    #[test]
+    fn a_pixel_picks_the_surface() {
+        let solid = isc_field::read(include_str!("../../../tests/fixtures/bracket.csg"), &Default::default()).unwrap().solid;
+        let shot = match shot(solid.clone(), None, (300, 200), Read::Cpu) {
+            Ok(s) => s,
+            Err(e) if e.contains("GPU") => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let cell = shot.cam.pixel(200) * 2.0;
+        let p = shot.renderer.hit_at(&shot.cam, 300, 200, 150.0, 100.0).unwrap().expect("the middle pixel meets the bracket");
+        assert!(solid.sd(p).abs() <= cell, "the pick at {p:?} reads {} off the surface (cell {cell})", solid.sd(p));
+        assert!(shot.renderer.hit_at(&shot.cam, 300, 200, 1.0, 1.0).unwrap().is_none(), "the corner pixel meets nothing");
+    }
+}
