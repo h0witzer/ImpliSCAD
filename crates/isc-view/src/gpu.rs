@@ -307,14 +307,17 @@ impl Renderer {
         self.queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&v));
     }
 
+    /// One pass of `pipeline` into `target`, cleared first: to black for pictures, and for
+    /// hits (Rgba32Float) to t = -1, nothing met, so a pass that draws nothing reads as no hit.
     fn pass(&self, enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline) {
+        let clear = if std::ptr::eq(pipeline, &self.pick) { wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: -1.0 } } else { wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } };
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("caster"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,

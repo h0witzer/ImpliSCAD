@@ -99,7 +99,8 @@ cursor under it (OpenSCAD pans faster). F fits, R reloads, Escape closes.
 
 Bakes read each brick on the GPU from a tape made for it, straight into the atlas the
 caster draws from, a few thousand bricks at a time while frames go on; bricks are kept
-across views, and a saved edit re-bakes only bricks near what it changed (M2 in
+across views, levels are chosen by distance from the eye (cells about a pixel wide
+wherever the surface is), and a saved edit re-bakes only bricks near what it changed (M2 in
 [docs/ROADMAP.md](docs/ROADMAP.md); `view --drive <n>` measures zooming in). `--cpu` reads the same tapes on the CPU (0.26, 0.96,
 0.19 and 0.24 s on these four); `--kernel` reads every node through the generated GPU
 kernel, the path before M2 (0.79, 2.9, 0.69 and 0.61 s). Frames are `view --shot --bench 30`: the GPU's time a frame, averaged over 30

@@ -49,6 +49,10 @@ struct Placed {
     lo: V3,
     nb: [i64; 3],
     g0: [i64; 3],
+    /// The descent's map (boxes decided whole), the bricks it would read, and their tapes:
+    /// kept, so a view that moves without moving the level only chooses bricks again.
+    base: Vec<u32>,
+    read: Vec<[i64; 3]>,
     map: Vec<u32>,
     /// Bricks still to bake, the nearest the view's center last.
     todo: Vec<[i64; 3]>,
@@ -65,6 +69,141 @@ impl Placed {
         let side = B as f64 * self.h;
         self.lo + V3::new(side * b[0] as f64, side * b[1] as f64, side * b[2] as f64)
     }
+}
+
+/// How levels are chosen for a view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lod {
+    /// Each level about the orbit's center, cells a pixel wide there (icam-sim's clipmaps).
+    Pivot,
+    /// By distance from the eye: each level where its cells are about a pixel wide, only
+    /// the bricks the view can see (the default).
+    Eye,
+}
+
+/// The choice of levels in use: `Lod::Eye`, or `Lod::Pivot` where the ISC_LOD environment
+/// variable says `pivot` (to compare the two on the same views).
+pub fn lod() -> Lod {
+    match std::env::var("ISC_LOD").as_deref() {
+        Ok("pivot") => Lod::Pivot,
+        _ => Lod::Eye,
+    }
+}
+
+/// How much wider than the screen, and how far either side of its band of distance, a
+/// level's bricks are chosen: a small turn or zoom needs no new bake.
+const MARGIN: f64 = 1.25;
+
+/// What a view sees, for choosing levels and bricks by distance from the eye.
+#[derive(Clone, Copy, Debug)]
+pub struct Sight {
+    pub eye: V3,
+    fwd: V3,
+    right: V3,
+    up: V3,
+    /// Half the view's width and height over depth.
+    tx: f64,
+    ty: f64,
+    /// A pixel's width over distance.
+    pub alpha: f64,
+}
+
+impl Sight {
+    pub fn new(cam: &crate::gpu::Camera, w: u32, h: u32) -> Sight {
+        let (fwd, right, up) = cam.frame();
+        let ty = (cam.fov.to_radians() / 2.0).tan();
+        let tx = ty * w.max(1) as f64 / h.max(1) as f64;
+        Sight { eye: cam.eye(), fwd, right, up, tx, ty, alpha: 2.0 * ty / h.max(1) as f64 }
+    }
+
+    /// Whether any of the box may be in view, the view widened by MARGIN all round.
+    pub fn sees(&self, b: isc_field::geom::Aabb) -> bool {
+        let cs = b.corners();
+        let rel: Vec<(f64, f64, f64)> = cs.iter().map(|&c| {
+            let v = c - self.eye;
+            (v.dot(self.fwd), v.dot(self.right), v.dot(self.up))
+        }).collect();
+        let (tx, ty) = (self.tx * MARGIN, self.ty * MARGIN);
+        !(rel.iter().all(|r| r.0 <= 0.0)
+            || rel.iter().all(|r| r.1 > tx * r.0)
+            || rel.iter().all(|r| -r.1 > tx * r.0)
+            || rel.iter().all(|r| r.2 > ty * r.0)
+            || rel.iter().all(|r| -r.2 > ty * r.0))
+    }
+}
+
+/// A level's placement, and the box of the finer level inside it (whose bricks it need not
+/// bake: the caster reads the finest level holding a point).
+#[derive(Clone, Copy, Debug)]
+struct Choice {
+    e: i32,
+    lo: V3,
+    nb: [i64; 3],
+    inner: Option<isc_field::geom::Aabb>,
+}
+
+/// Points of the model the view sees: the exact field traced along a coarse grid of rays
+/// (`isc_render::trace`), with their distances from the eye.
+fn seen(solid: &Solid, s: &Sight, reach: f64) -> Vec<(V3, f64)> {
+    let (nx, ny) = (24, 16);
+    (0..nx * ny)
+        .into_par_iter()
+        .filter_map(|i| {
+            let (x, y) = ((i % nx) as f64 + 0.5, (i / nx) as f64 + 0.5);
+            let (u, v) = (2.0 * x / nx as f64 - 1.0, 1.0 - 2.0 * y / ny as f64);
+            let d = (s.fwd + s.right * (u * s.tx) + s.up * (v * s.ty)).unit();
+            let p = isc_render::trace(solid, s.eye, d, 0.0, reach, reach * 1e-6).0?;
+            Some((p, (p - s.eye).len()))
+        })
+        .collect()
+}
+
+/// The levels for a view by distance from the eye, finest first.
+///
+/// A level of cells of side h is right where a pixel is about h wide: from h / alpha /
+/// sqrt 2 to h / alpha * sqrt 2 from the eye. A level of `n` bricks a side cannot cover all
+/// of that at a pixel a cell (the view's width there is about 150 bricks of it), so the
+/// levels nest outward from the surface nearest the eye: the finest is the one the nearest
+/// visible point wants, placed about it; each coarser one is placed about the nearest
+/// visible point in its own band (or beyond), as near it as still holds the finer level's
+/// box, so whatever a level cannot reach falls to the next, twice its cell, and no further.
+/// The coarsest holds the whole model. Near surfaces get the fine cells, far ones the
+/// coarse, as perspective asks.
+fn choose(b: isc_field::geom::Aabb, s: &Sight, seen: &[(V3, f64)], floor: i32, n: i64) -> Vec<Choice> {
+    // The finest cell at which one level holds the whole model: the coarsest level.
+    let mut whole = floor;
+    while !crate::cache::place(b, 2f64.powi(whole), b.center(), n).2 {
+        whole += 1;
+    }
+    let near = seen.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let first = if near.is_finite() { ((near * s.alpha).log2().round() as i32).clamp(floor, whole) } else { whole };
+    let mut out: Vec<Choice> = Vec::new();
+    let mut held: Option<isc_field::geom::Aabb> = None;
+    for e in first..whole {
+        let h = 2f64.powi(e);
+        let d0 = if e == first { 0.0 } else { h / s.alpha / std::f64::consts::SQRT_2 / MARGIN };
+        let side = B as f64 * h;
+        let extent = side * n as f64;
+        // The nearest visible point at or beyond the band's near edge.
+        let mut at = seen.iter().filter(|p| p.1 >= d0).min_by(|a, c| a.1.total_cmp(&c.1)).map_or_else(|| held.map_or(b.center(), |f| f.center()), |p| p.0);
+        if let Some(f) = held {
+            // As near that as still holds the finer level's box (grown by a brick).
+            let f = f.grow(side);
+            let lo = V3::new(f.max.x - extent * 0.5, f.max.y - extent * 0.5, f.max.z - extent * 0.5);
+            let hi = V3::new(f.min.x + extent * 0.5, f.min.y + extent * 0.5, f.min.z + extent * 0.5);
+            at = V3::new(
+                if lo.x <= hi.x { at.x.clamp(lo.x, hi.x) } else { f.center().x },
+                if lo.y <= hi.y { at.y.clamp(lo.y, hi.y) } else { f.center().y },
+                if lo.z <= hi.z { at.z.clamp(lo.z, hi.z) } else { f.center().z },
+            );
+        }
+        let (lo, nb, _) = crate::cache::place(b, h, at, n);
+        out.push(Choice { e, lo, nb, inner: held });
+        held = Some(isc_field::geom::Aabb::new(lo, lo + V3::new(side * nb[0] as f64, side * nb[1] as f64, side * nb[2] as f64)));
+    }
+    let (lo, nb, _) = crate::cache::place(b, 2f64.powi(whole), b.center(), n);
+    out.push(Choice { e: whole, lo, nb, inner: held });
+    out
 }
 
 /// A level as the caster reads it.
@@ -198,35 +337,86 @@ impl Store {
             return;
         }
         let floor = (b.size().len() * 1e-6).log2().floor() as i32;
-        let want = levels_for(b, at, pixel, floor);
-        self.placed.retain(|e, _| want.iter().any(|w| w.0 == *e));
-        let fresh: Vec<(i32, V3, [i64; 3])> = want.into_iter().filter(|&(e, lo, nb)| self.placed.get(&e).is_none_or(|p| p.lo != lo || p.nb != nb)).collect();
-        let descents: Vec<(i32, V3, [i64; 3], Descent)> = fresh.into_par_iter().map(|(e, lo, nb)| (e, lo, nb, self.cache.descend(e, lo, nb))).collect();
-        for (e, lo, nb, d) in descents {
-            let mut p = Placed { h: 2f64.powi(e), lo, nb, g0: d.g0, map: d.map, todo: Vec::new(), tapes: d.tapes, dirty: true };
-            for &bk in &d.read {
-                let key = (e, [bk[0] + d.g0[0], bk[1] + d.g0[1], bk[2] + d.g0[2]]);
+        let want: Vec<Choice> = levels_for(b, at, pixel, floor).into_iter().map(|(e, lo, nb)| Choice { e, lo, nb, inner: None }).collect();
+        self.place(want, None, at);
+    }
+
+    /// The levels for a view (`Lod`): of a w x h view through `cam`.
+    pub fn plan_view(&mut self, cam: &crate::gpu::Camera, w: u32, h: u32, lod: Lod) {
+        let b = self.cache.bounds();
+        if b.is_empty() {
+            self.placed.clear();
+            return;
+        }
+        match lod {
+            Lod::Pivot => self.plan(cam.target, cam.pixel(h)),
+            Lod::Eye => {
+                let s = Sight::new(cam, w, h);
+                let floor = (b.size().len() * 1e-6).log2().floor() as i32;
+                let reach = (s.eye - b.center()).len() + b.size().len();
+                let pts = seen(&self.cache.src.solid, &s, reach);
+                let want = choose(b, &s, &pts, floor, LEVEL_BRICKS);
+                // Bricks nearest the eye first: they are the largest on screen.
+                self.place(want, Some(s), s.eye);
+            }
+        }
+    }
+
+    /// Places these levels: those placed as before keep their descent; the rest are split
+    /// anew. In each, every brick it wants (with `sight`, those in view and not inside the
+    /// finer level's box) is found baked or queued, nearest `at` first; the rest are ABSENT.
+    fn place(&mut self, want: Vec<Choice>, sight: Option<Sight>, at: V3) {
+        self.placed.retain(|e, _| want.iter().any(|w| w.e == *e));
+        let fresh: Vec<Choice> = want.iter().copied().filter(|c| self.placed.get(&c.e).is_none_or(|p| p.lo != c.lo || p.nb != c.nb)).collect();
+        let descents: Vec<(Choice, Descent)> = fresh.into_par_iter().map(|c| (c, self.cache.descend(c.e, c.lo, c.nb))).collect();
+        for (c, d) in descents {
+            let p = Placed { h: 2f64.powi(c.e), lo: c.lo, nb: c.nb, g0: d.g0, base: d.map.clone(), read: d.read, map: d.map, todo: Vec::new(), tapes: d.tapes, dirty: true };
+            self.placed.insert(c.e, p);
+        }
+        let coarsest = want.last().map(|l| l.e);
+        for c in &want {
+            let p = self.placed.get_mut(&c.e).expect("placed above");
+            p.map.clone_from(&p.base);
+            p.todo.clear();
+            let side = B as f64 * p.h;
+            let mut keyed: Vec<(f64, [i64; 3])> = Vec::new();
+            let mut found = 0;
+            for &bk in &p.read {
                 let i = p.at(bk);
+                let lo = p.first(bk);
+                let brick = isc_field::geom::Aabb::new(lo, lo + V3::new(side, side, side));
+                // The coarsest level keeps every brick: there is always a level to draw from,
+                // whatever the view turns to before it is planned again.
+                let wanted = match sight {
+                    Some(s) if Some(c.e) != coarsest => s.sees(brick) && !c.inner.is_some_and(|f| f.min.x <= brick.min.x && f.min.y <= brick.min.y && f.min.z <= brick.min.z && f.max.x >= brick.max.x && f.max.y >= brick.max.y && f.max.z >= brick.max.z),
+                    _ => true,
+                };
+                if !wanted {
+                    p.map[i] = ABSENT;
+                    continue;
+                }
+                let key = (c.e, [bk[0] + p.g0[0], bk[1] + p.g0[1], bk[2] + p.g0[2]]);
                 p.map[i] = match self.resident.get(&key) {
                     Some(Res::Slot(s)) => *s,
                     Some(Res::Air) => AIR,
                     Some(Res::Solid) => SOLID,
                     None => {
-                        p.todo.push(bk);
+                        keyed.push(((lo + V3::new(side, side, side) * 0.5 - at).len(), bk));
                         ABSENT
                     }
                 };
+                if !matches!(p.map[i], ABSENT) {
+                    found += 1;
+                }
             }
-            self.stats.reused += d.read.len() - p.todo.len();
+            self.stats.reused += found;
+            keyed.sort_by(|a, c| c.0.total_cmp(&a.0));
+            p.todo = keyed.into_iter().map(|(_, bk)| bk).collect();
             // Air skips now, ABSENT counting as not air: they stay right as bricks come
             // (one baked to air only leaves them shorter than they could be), and are worked
             // out again once the level is whole.
-            skips(&mut p.map, nb);
-            let side = B as f64 * p.h;
-            let mut keyed: Vec<(f64, [i64; 3])> = p.todo.iter().map(|&bk| ((p.first(bk) + V3::new(side, side, side) * 0.5 - at).len(), bk)).collect();
-            keyed.sort_by(|a, c| c.0.total_cmp(&a.0));
-            p.todo = keyed.into_iter().map(|(_, bk)| bk).collect();
-            self.placed.insert(e, p);
+            skips(&mut p.map, p.nb);
+            p.dirty = true;
         }
     }
 

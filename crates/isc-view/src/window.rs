@@ -27,7 +27,7 @@ pub type Loader = Arc<dyn Fn() -> Result<(Solid, Vec<String>), String> + Send + 
 
 /// What the window asks the baker for.
 enum Ask {
-    View { cam: Camera, h_px: u32 },
+    View { cam: Camera, w_px: u32, h_px: u32 },
     Reload,
     /// The renderer's device: a store bakes straight into buffers it draws from.
     Device(wgpu::Device, wgpu::Queue, String),
@@ -59,7 +59,7 @@ fn store_baker(load: Loader, asks: Receiver<Ask>, back: Sender<Back>, wake: Even
     };
     let mut gpu: Option<(wgpu::Device, wgpu::Queue, String)> = None;
     let mut store: Option<crate::store::Store> = None;
-    let mut view: Option<(Camera, u32)> = None;
+    let mut view: Option<(Camera, u32, u32)> = None;
     let mut planned = false;
     let mut last_publish = Instant::now();
     let mut t0 = Instant::now();
@@ -78,8 +78,8 @@ fn store_baker(load: Loader, asks: Receiver<Ask>, back: Sender<Back>, wake: Even
         let mut reload = false;
         for a in got {
             match a {
-                Ask::View { cam, h_px } => {
-                    view = Some((cam, h_px));
+                Ask::View { cam, w_px, h_px } => {
+                    view = Some((cam, w_px, h_px));
                     planned = false;
                 }
                 Ask::Reload => reload = true,
@@ -119,9 +119,9 @@ fn store_baker(load: Loader, asks: Receiver<Ask>, back: Sender<Back>, wake: Even
                 Err(e) => send(Back::Error(e)),
             }
         }
-        let (Some(st), Some((cam, h_px))) = (store.as_mut(), view) else { continue };
+        let (Some(st), Some((cam, w_px, h_px))) = (store.as_mut(), view) else { continue };
         if !planned {
-            st.plan(cam.target, cam.pixel(h_px));
+            st.plan_view(&cam, w_px, h_px, crate::store::lod());
             planned = true;
             t0 = Instant::now();
         }
@@ -178,7 +178,7 @@ fn baker(load: Loader, read: crate::source::Read, asks: Receiver<Ask>, back: Sen
         let mut reload = cache.is_none();
         for a in pending.drain(..) {
             match a {
-                Ask::View { cam, h_px } => view = Some((cam, h_px)),
+                Ask::View { cam, h_px, .. } => view = Some((cam, h_px)),
                 Ask::Reload => reload = true,
                 Ask::Device(..) => {}
             }
@@ -287,7 +287,7 @@ const SETTLE: Duration = Duration::from_millis(120);
 impl App {
     fn ask(&self) {
         if let (Some(cam), Some(g)) = (self.cam, &self.gfx) {
-            let _ = self.asks.send(Ask::View { cam, h_px: g.config.height });
+            let _ = self.asks.send(Ask::View { cam, w_px: g.config.width, h_px: g.config.height });
         }
     }
 

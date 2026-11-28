@@ -12,7 +12,7 @@ usage: impliscad <command> <model.csg|model.scad> [options]
 
 commands:
   view                     a window on the model, drawn from its cached field; reloads on save
-         [--shot <out.png>] one frame offscreen instead  [--size <w>x<h>] [--az <deg>] [--el <deg>] [--zoom <k>]
+         [--shot <out.png>] one frame offscreen instead  [--size <w>x<h>] [--az <deg>] [--el <deg>] [--zoom <k>] [--target <x,y,z>]
          [--check]          with --shot: every ray against the exact field
          [--bench <n>]      with --shot: the GPU's time a frame over n frames (ISC_CASTER_FLAGS switches stages off)
          [--drive <n>]      headless: n zooms toward the model (each by --factor, 0.5), baked a step at a
@@ -275,6 +275,13 @@ fn view(a: &Args) -> Result<(), String> {
     cam.az = a.flag("az")?.unwrap_or(cam.az);
     cam.el = a.flag("el")?.unwrap_or(cam.el);
     cam.dist /= a.flag::<f64>("zoom")?.unwrap_or(1.0);
+    if let Some(t) = a.flag::<String>("target")? {
+        let v: Vec<f64> = t.split(',').map(|x| x.trim().parse().map_err(|_| format!("--target {t}: x,y,z"))).collect::<Result<_, _>>()?;
+        if v.len() != 3 {
+            return Err("--target is x,y,z".into());
+        }
+        cam.target = V3::new(v[0], v[1], v[2]);
+    }
     let check = a.flags.iter().any(|f| f.0 == "check");
     let solid = m.solid.clone();
     if let Some(n) = a.flag::<u32>("drive")? {

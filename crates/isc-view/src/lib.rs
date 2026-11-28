@@ -97,7 +97,7 @@ fn shot_store(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32)) -> Result<S
     r.attach(&store.map, &store.atlas, store.origin);
     let cam = cam.unwrap_or_else(|| Camera::fit(b));
     let t = std::time::Instant::now();
-    store.plan(cam.target, cam.pixel(h));
+    store.plan_view(&cam, w, h, store::lod());
     store.settle(|p| r.apply(p))?;
     let bake = t.elapsed().as_secs_f64();
     r.set_view(&cam, w, h);
@@ -148,7 +148,7 @@ pub fn drive(solid: Solid, (w, h): (u32, u32), steps: u32, factor: f64) -> Resul
         store.stats.longest_bake = 0.0;
         let before = store.stats;
         let t0 = std::time::Instant::now();
-        store.plan(cam.target, cam.pixel(h));
+        store.plan_view(&cam, w, h, store::lod());
         let plan = t0.elapsed().as_secs_f64();
         let mut last = std::time::Instant::now();
         let mut longest = 0.0f64;

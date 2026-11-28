@@ -310,9 +310,32 @@ precision on the full model, exact zeros by the zero rule (M0).
    for bit, what a fresh bake of the edited model holds (test). `view --shot --check` gives
    the figures it gave before.
    Still open: the frame cost of many levels at deep zooms; planning each placement anew
-   (descending a whole level) rather than scrolling it; and detail by distance from the
-   eye, next.
-5. **Later, measured first:** a 3D texture atlas so the march samples in hardware with the
+   (descending a whole level) rather than scrolling it.
+5. **Detail by distance from the eye** (*done 2026-11-28*, `store::choose`; `ISC_LOD=pivot`
+   gives the clipmaps about the orbit's center back, to compare). Detail about the pivot
+   put the finest cells where the view turns, not where the surface is near the eye:
+   pivoting about the far end of the plate and swinging the eye in left the near surface
+   in the coarsest cells, and the finest cells were never where one looked. A level of
+   cells of side h is right where a pixel is about h wide, h / alpha from the eye; no
+   64-brick level covers that band at a pixel a cell (about 150 bricks across), so the
+   levels nest outward from the surface nearest the eye. The model's visible points are
+   found by tracing the exact field along a 24 x 16 grid of rays; the finest level is the
+   one the nearest wants, placed about it; each coarser one about the nearest visible point
+   in its band, as near it as still holds the finer box, so what a level cannot reach falls
+   only to the next. A level bakes only bricks in view (the screen widened by a quarter) not
+   inside the finer level's box; the coarsest holds every brick. Two tries failed first and
+   are recorded: levels skipping their too-near bricks as ABSENT sent rays through a level
+   switch a brick and out of their switches (holes), and a sphere of nearness about the eye
+   left the near foreground to the coarsest level wherever the finest box did not reach it.
+   Measured against the pivot (`view --shot --check`, 1200 x 800): the plate grazing at 6x,
+   cells to 0.0078 mm near the eye against 0.0625, p99 0.39 mm against 2.69, 61k bricks
+   against 59k; at 12x looking down, 1,247 rays through material against 1,316 and 35k
+   bricks against 81k; the bracket at 8x, 5 against 6 and 54k against 74k; the plate with
+   the pivot at its far corner and the eye low over the near end, cells to 0.0625 mm
+   against 0.25 and the near holes sharp where the pivot's were blurs. Zooming costs more:
+   41 to 61k bricks a zoom against 26 to 36k and 0.76 to 1.27 s to full detail against 0.49
+   to 0.81 (`view --drive 5`), the price of the whole view sharp rather than its middle.
+6. **Later, measured first:** a 3D texture atlas so the march samples in hardware with the
    exact in-cell solve only in the last cell; a depth buffer out.
 
 ### v1: OpenSCAD's remaining operations, and the viewer
