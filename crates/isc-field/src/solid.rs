@@ -4,7 +4,12 @@
 //! the distance to the node's boundary (a *bound*). Where a node is marked exact
 //! (`exact()`), its field *is* the signed distance. Primitives are exact; a rigid or
 //! uniformly scaled transform keeps exactness; booleans of two or more operands and
-//! non-uniform transforms give bounds. The zero set and the sign are exact everywhere.
+//! non-uniform transforms give bounds. The sign is exact wherever the value is not zero.
+//! Where it is exactly zero the value cannot tell surface from a face two operands share
+//! (a crack between parts placed face to face reads zero with material on both sides; a
+//! skin left by a flush cut reads zero with air on both sides), so anything that asks
+//! "inside?" asks `Solid::inside`, which decides zeros from the field around the point
+//! (zero.rs, inside.rs).
 //!
 //! Unions of two or more operands read each operand as `max(child, box_sd)` with the
 //! operand's own bounding box. That is the same set, still a bound, still 1-Lipschitz, and
@@ -154,12 +159,7 @@ pub struct Revolve {
     pub exact: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct Polyhedron {
-    pub points: Vec<V3>,
-    pub tris: Vec<[u32; 3]>,
-    pub bounds: Aabb,
-}
+pub use crate::mesh3::Polyhedron;
 
 // ---- 2D -------------------------------------------------------------------------------
 
@@ -278,76 +278,6 @@ fn cap2(s: &Shape2, p: V2, cap: f64) -> f64 {
 }
 
 // ---- 3D -------------------------------------------------------------------------------
-
-/// Closest point on a triangle (Ericson, Real-Time Collision Detection, 5.1.5).
-fn closest_on_triangle(p: V3, a: V3, b: V3, c: V3) -> V3 {
-    let (ab, ac, ap) = (b - a, c - a, p - a);
-    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-    let bp = p - b;
-    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return a + ab * (d1 / (d1 - d3));
-    }
-    let cp = p - c;
-    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return a + ac * (d2 / (d2 - d6));
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    }
-    let den = 1.0 / (va + vb + vc);
-    a + ab * (vb * den) + ac * (vc * den)
-}
-
-/// The solid angle the triangle subtends at p, signed by its orientation
-/// (Van Oosterom and Strackee 1983).
-fn solid_angle(p: V3, a: V3, b: V3, c: V3) -> f64 {
-    let (a, b, c) = (a - p, b - p, c - p);
-    let (la, lb, lc) = (a.len(), b.len(), c.len());
-    let num = a.dot(b.cross(c));
-    let den = la * lb * lc + a.dot(b) * lc + a.dot(c) * lb + b.dot(c) * la;
-    2.0 * num.atan2(den)
-}
-
-impl Polyhedron {
-    pub fn new(points: Vec<V3>, tris: Vec<[u32; 3]>) -> Polyhedron {
-        let bounds = points.iter().fold(Aabb::EMPTY, |b, &p| b.add_point(p));
-        Polyhedron { points, tris, bounds }
-    }
-
-    /// Distance to the nearest triangle, negative where the winding number about p is
-    /// not zero (either orientation: OpenSCAD writes faces clockwise from outside).
-    pub fn sd(&self, p: V3) -> f64 {
-        let mut d2 = f64::INFINITY;
-        let mut w = 0.0;
-        for t in &self.tris {
-            let [a, b, c] = t.map(|i| self.points[i as usize]);
-            let q = closest_on_triangle(p, a, b, c) - p;
-            d2 = d2.min(q.dot(q));
-            w += solid_angle(p, a, b, c);
-        }
-        let d = d2.sqrt();
-        // The winding number of a closed mesh is a whole number; read it to the nearest.
-        if (w / (4.0 * std::f64::consts::PI)).abs() > 0.5 {
-            -d
-        } else {
-            d
-        }
-    }
-}
 
 /// The exact distance of a frustum about +z from z = -hh (radius r1) to z = hh (r2)
 /// (Quilez's capped cone).

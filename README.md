@@ -37,10 +37,16 @@ the tree it leaves behind. From that tree it can:
 A `.scad` file is run through `openscad` (or `$OPENSCAD`) first, if it is installed.
 
 **Supported in v0:** `cube`, `sphere`, `cylinder` (including cones and frusta),
-`polyhedron`, `circle`, `square`, `polygon` (with holes), `multmatrix`,
+`polyhedron`, `circle`, `square`, `polygon` (with holes), `multmatrix`, `resize`,
 `union`/`group`/`render`/`color`, `difference`, `intersection`, `linear_extrude`
 (no twist or taper) and full `rotate_extrude`. The `%`, `#`, `!` and `*` modifiers are
 honoured.
+
+**No epsilon fudges.** Parts placed face to face fuse, cuts flush with a face go all the
+way through, and parts that only touch intersect to nothing, without the `+0.01` that
+OpenSCAD models add to get there. Where the field reads exactly zero, ImpliSCAD decides
+inside or outside from the field around the point (the rule libfive uses), so nothing
+about the model is moved.
 
 **`$fn`:** circles are exact. An explicit small `$fn` (3 to 8, set by `--fn-polygon-max`)
 is read as an intended polygon, such as a hex nut's `cylinder($fn = 6)`, and is built the

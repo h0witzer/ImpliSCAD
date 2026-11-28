@@ -60,10 +60,6 @@ fn add(a: Ix, b: Ix) -> Ix {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
-fn inside(v: f64) -> bool {
-    v < 0.0
-}
-
 /// Meshes the solid with cells of side `cell`.
 pub fn mesh(s: &Solid, cell: f64) -> Result<(Mesh, Report), String> {
     let t0 = std::time::Instant::now();
@@ -80,7 +76,12 @@ pub fn mesh(s: &Solid, cell: f64) -> Result<(Mesh, Report), String> {
     if cells_total > 1e13 {
         return Err(format!("{} x {} x {} cells is more than the descent is built for; use a larger cell", dims[0], dims[1], dims[2]));
     }
-    let g = Grid { s, lo: bb.min - V3::new(2.0, 2.0, 2.0) * cell, h: cell };
+    // The grid starts two and a half cells below the box, so its nodes sit half a cell off
+    // every face at a whole number of cells from the box's corner (most of an OpenSCAD
+    // model). Nodes on a face are decided correctly either way (the zero rule), but an
+    // edge crossing that lands exactly on a model edge takes a normal blended from both
+    // faces there, which nudges the vertex placed from it.
+    let g = Grid { s, lo: bb.min - V3::new(2.5, 2.5, 2.5) * cell, h: cell };
 
     // 1. The descent, level by level, in parallel within each level.
     let mut side = 1i64;
@@ -107,11 +108,13 @@ pub fn mesh(s: &Solid, cell: f64) -> Result<(Mesh, Report), String> {
     let mut nodes: Vec<Ix> = active.iter().flat_map(|&c| CORNERS.iter().map(move |k| add(c, *k))).collect();
     nodes.par_sort_unstable();
     nodes.dedup();
-    let vals: Vec<f64> = nodes.par_iter().map(|&n| g.s.sd(g.at(n))).collect();
-    let mut value: HashMap<Ix, f64> = nodes.into_iter().zip(vals).collect();
+    // Each node's side: the sign, and at an exact zero the zero rule (isc_field::zero), so
+    // a face two parts share is not taken for surface.
+    let sides: Vec<bool> = nodes.par_iter().map(|&n| g.s.inside(g.at(n))).collect();
+    let mut side: HashMap<Ix, bool> = nodes.into_iter().zip(sides).collect();
 
     // 2. Vertices.
-    let placed: Vec<(Ix, Option<V3>)> = active.par_iter().map(|&c| (c, vertex(&g, c, &|n| value.get(&n).copied().unwrap_or_else(|| g.s.sd(g.at(n)))))).collect();
+    let placed: Vec<(Ix, Option<V3>)> = active.par_iter().map(|&c| (c, vertex(&g, c, &|n| side.get(&n).copied().unwrap_or_else(|| g.s.inside(g.at(n)))))).collect();
     let mut index: HashMap<Ix, u32> = HashMap::new();
     let mut m = Mesh::default();
     for (c, v) in placed {
@@ -125,7 +128,7 @@ pub fn mesh(s: &Solid, cell: f64) -> Result<(Mesh, Report), String> {
     // 3. Quads, one per crossed grid edge, found from every crossed cell's edges.
     let mut done: HashSet<(Ix, usize)> = HashSet::new();
     let crossed_cells: Vec<Ix> = index.keys().copied().collect();
-    let node = |n: Ix, value: &mut HashMap<Ix, f64>| *value.entry(n).or_insert_with(|| g.s.sd(g.at(n)));
+    let node = |n: Ix, side: &mut HashMap<Ix, bool>| *side.entry(n).or_insert_with(|| g.s.inside(g.at(n)));
     for c in crossed_cells {
         for &(a, b) in &EDGES {
             let (n0, n1) = (add(c, CORNERS[a]), add(c, CORNERS[b]));
@@ -133,8 +136,8 @@ pub fn mesh(s: &Solid, cell: f64) -> Result<(Mesh, Report), String> {
             if !done.insert((n0, axis)) {
                 continue;
             }
-            let (v0, v1) = (node(n0, &mut value), node(n1, &mut value));
-            if inside(v0) == inside(v1) {
+            let (v0, v1) = (node(n0, &mut side), node(n1, &mut side));
+            if v0 == v1 {
                 continue;
             }
             let (ba, ca) = ((axis + 1) % 3, (axis + 2) % 3);
@@ -151,7 +154,7 @@ pub fn mesh(s: &Solid, cell: f64) -> Result<(Mesh, Report), String> {
                     Some(&i) => i,
                     None => {
                         // A cell the descent dropped by rounding: place it now.
-                        let v = vertex(&g, cell_ix, &|n| value.get(&n).copied().unwrap_or_else(|| g.s.sd(g.at(n)))).unwrap_or_else(|| g.at(cell_ix) + V3::new(0.5, 0.5, 0.5) * cell);
+                        let v = vertex(&g, cell_ix, &|n| side.get(&n).copied().unwrap_or_else(|| g.s.inside(g.at(n)))).unwrap_or_else(|| g.at(cell_ix) + V3::new(0.5, 0.5, 0.5) * cell);
                         let i = m.vertices.len() as u32;
                         m.vertices.push(v);
                         index.insert(cell_ix, i);
@@ -159,7 +162,7 @@ pub fn mesh(s: &Solid, cell: f64) -> Result<(Mesh, Report), String> {
                     }
                 };
             }
-            if !inside(v0) {
+            if !v0 {
                 q.reverse();
             }
             // Split along the shorter diagonal.
@@ -178,22 +181,22 @@ pub fn mesh(s: &Solid, cell: f64) -> Result<(Mesh, Report), String> {
 }
 
 /// The cell's vertex, or None when the surface does not cross its edges.
-fn vertex(g: &Grid, c: Ix, value: &dyn Fn(Ix) -> f64) -> Option<V3> {
-    let corner: [f64; 8] = std::array::from_fn(|k| value(add(c, CORNERS[k])));
-    if corner.iter().all(|&v| inside(v)) || corner.iter().all(|&v| !inside(v)) {
+fn vertex(g: &Grid, c: Ix, side: &dyn Fn(Ix) -> bool) -> Option<V3> {
+    let corner: [bool; 8] = std::array::from_fn(|k| side(add(c, CORNERS[k])));
+    if corner.iter().all(|&v| v) || corner.iter().all(|&v| !v) {
         return None;
     }
     let mut pts = Vec::new();
     let mut normals = Vec::new();
     for &(a, b) in &EDGES {
-        if inside(corner[a]) == inside(corner[b]) {
+        if corner[a] == corner[b] {
             continue;
         }
         let (mut pa, mut pb) = (g.at(add(c, CORNERS[a])), g.at(add(c, CORNERS[b])));
-        let ina = inside(corner[a]);
+        let ina = corner[a];
         for _ in 0..40 {
             let mid = (pa + pb) * 0.5;
-            if inside(g.s.sd(mid)) == ina {
+            if g.s.inside(mid) == ina {
                 pa = mid;
             } else {
                 pb = mid;
@@ -322,6 +325,45 @@ mod tests {
         assert_eq!(m.open_edges(), 0);
         let exact = 4.0 / 3.0 * std::f64::consts::PI * 1000.0;
         assert!((m.volume() - exact).abs() / exact < 2e-3, "{} vs {exact}", m.volume());
+    }
+
+    /// Faces two parts share must not come out as surface. The models put those faces a
+    /// whole number of half cells from the grid's start, so grid nodes land exactly on
+    /// them and the zero rule decides them.
+    #[test]
+    fn shared_faces_leave_no_sheets() {
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // Two blocks face to face at x = 10.25: one 20 x 10 x 10 block.
+        let touching = solid("union() { cube(size = [10.25, 10, 10]); multmatrix([[1, 0, 0, 10.25], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = [9.75, 10, 10]); }");
+        // A step: a low block (top at 5.25) beside a tall one, with a hole through the low
+        // block cut flush with its top.
+        let flush = solid("difference() { union() { cube(size = [10, 10, 5.25]); multmatrix([[1, 0, 0, 10], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = [5, 10, 10]); } multmatrix([[1, 0, 0, 3], [0, 1, 0, 3], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = [4, 4, 5.25]); }");
+        // Two blocks face to face, intersected: nothing.
+        let meeting = solid("intersection() { cube(size = [10.25, 10, 10]); multmatrix([[1, 0, 0, 10.25], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = [9.75, 10, 10]); }");
+        assert!(touching.inside(V3::new(10.25, 5.0, 5.0)) && !flush.inside(V3::new(5.0, 5.0, 5.25)));
+        for cell in [0.5, 0.25] {
+            let (m, _) = mesh(&touching, cell).unwrap();
+            assert_eq!(m.open_edges(), 0);
+            assert!((m.volume() - 2000.0).abs() < 1e-6, "touching at {cell}: {}", m.volume());
+            let sheet = m.triangles.iter().filter(|t| t.iter().all(|&i| {
+                let v = m.vertices[i as usize];
+                near(v.x, 10.25) && v.y > 0.5 && v.y < 9.5 && v.z > 0.5 && v.z < 9.5
+            })).count();
+            assert_eq!(sheet, 0, "touching at {cell}: a sheet of {sheet} triangles at the shared face");
+
+            let (m, _) = mesh(&flush, cell).unwrap();
+            assert_eq!(m.open_edges(), 0);
+            let volume = 10.0 * 10.0 * 5.25 + 5.0 * 10.0 * 10.0 - 16.0 * 5.25;
+            assert!((m.volume() - volume).abs() < 1e-6, "flush at {cell}: {} vs {volume}", m.volume());
+            let skin = m.triangles.iter().filter(|t| t.iter().all(|&i| {
+                let v = m.vertices[i as usize];
+                near(v.z, 5.25) && (v.x - 5.0).abs() < 1.5 && (v.y - 5.0).abs() < 1.5
+            })).count();
+            assert_eq!(skin, 0, "flush at {cell}: a skin of {skin} triangles over the hole");
+
+            let (m, _) = mesh(&meeting, cell).unwrap();
+            assert_eq!(m.triangles.len(), 0, "meeting at {cell}: {} triangles", m.triangles.len());
+        }
     }
 
     #[test]

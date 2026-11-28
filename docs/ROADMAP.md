@@ -17,23 +17,40 @@ here without that compromise.
    asked for, never an internal representation. Nothing is tessellated to compute anything.
 2. **Every field is 1-Lipschitz, signed, and never larger than the distance.** Primitives
    are exact distances. Rigid and uniformly scaled transforms keep exactness. Booleans and
-   non-uniform transforms give bounds. The sign and the surface are exact everywhere. Each
-   node reports which it is (`Solid::exact`), and nothing reads a bound as a distance where
-   the answer depends on its size.
+   non-uniform transforms give bounds. The sign is exact wherever the value is not zero.
+   Each node reports which it is (`Solid::exact`), and nothing reads a bound as a distance
+   where the answer depends on its size.
 3. **One double-precision CPU reference.** `isc_field::Solid::sd` is the definition. The
    GPU kernel, the mesher and the renderer are checked against it, and a speed-up that
    changes a value is a bug. The union box tree is exact to the bit (`union3`).
 4. **GPU first, generated per model.** Each model compiles to straight-line WGSL with its
    constants inlined. No expression tape is interpreted.
 5. **No thresholds decide structure.** Inside and outside come from the sign, polygons from
-   even-odd crossing parity, and meshes from winding numbers. The two numbers that look like
-   thresholds are labels or export tuning, not structure: the similarity test only labels a
-   field exact or a bound, and the mesher's QEF weight only places vertices.
+   even-odd crossing parity, and meshes from pseudo-normals (or winding numbers for an open
+   mesh). The numbers that look like thresholds are labels or export tuning, not structure:
+   the similarity test only labels a field exact or a bound, the mesher's QEF weight only
+   places vertices, and `resize`'s seeding cell only chooses where a climb starts.
 6. **No holes.** The descent's pruning is sound because the field is 1-Lipschitz, the mesher
    places any cell rounding left out, and every crossed grid edge gives exactly one quad, so
    a mesh is closed by construction (`Mesh::open_edges` is 0 in every test).
 7. **Unsupported means an error, not an approximation.** A module v0 cannot read stops with
    its line number and the milestone that adds it.
+8. **Booleans are regularized, decided by the field, not by a fudge** (Derek, 2026-11-27).
+   Where the value is exactly zero, `Solid::inside` reads the field around the point: each
+   node gives the open cones of directions in which it turns negative and positive (surface
+   normals for primitives; `min` unites negative cones, `max` intersects them, negation swaps
+   them, transforms carry them), and the point is inside when some direction leads into
+   material. Parts placed face to face fuse, flush cuts leave no skin, parts that only touch
+   intersect to nothing, and the surface belongs to the solid. It is libfive's rule
+   (`FeatureEvaluator::isInside`), written fresh for exact distance primitives; it has no
+   size, changes no value, and is asked only at exact zeros. Rejected on the way: a numeric
+   fudge (ImplicitCAD's smallest-double nudge in `difference`); operand perturbation (union
+   operands and cutters grown by an infinitesimal), which decides by operator type rather
+   than geometry; a single fixed direction, which leaves a convention at edge contacts.
+   Fidget has no such rule, and its README calls its meshing much less battle-tested than
+   libfive's. Every user of the sign (mesher, renderer, extents, the viewer's bake) goes
+   through `inside`; the GPU kernel returns values, and the viewer will send exact zeros to
+   the CPU to be decided, as icam-sim's part kernel does with the nodes it flags.
 
 ## The language
 
@@ -95,6 +112,28 @@ The `.csg` reader, the field tree, exact primitives, transforms and booleans, th
 over unions, the field file, generated WGSL checked on the GPU, mesh export by sparse dual
 contouring, a reference picture, and the CLI.
 
+### M0: field fixes (done, 2026-11-27)
+
+- **The zero rule** (decision 8): `zero.rs` and `inside.rs`. Two touching cubes meshed at
+  0.5 mm cells had 900 triangles inside the solid (a sheet at the shared face) while the
+  volume and open-edge checks both passed; now none. The bracket fixture lost about 8,300
+  triangles of hidden sheet where its rib meets the base and wall.
+- **`resize()`**, OpenSCAD's rule, scaling about the origin from the child's real extent.
+- **Tight extents** (`bounds.rs`): exact from the tree for primitives, transforms and
+  unions (closed-form supports); below an intersection or difference, from a thin slab
+  under the bound when a face survived, otherwise by climbing from coarse seeds along the
+  surface. A climbed face is real material, so it never overshoots; it is a measurement,
+  not a proof, and the report says which.
+- **Polyhedra** (`mesh3.rs`): a box tree over the triangles, sign from angle-weighted
+  pseudo-normals for closed meshes (bit for bit the winding number's answer, tested), the
+  winding number kept for open ones. Polyhedra stay input data only: library code that
+  builds shapes as point lists is to be replaced by native modules (the language plan), not
+  served by better polyhedra.
+- The mesher's grid now starts half a cell off the model's box, so its nodes miss faces a
+  whole number of cells from the corner. That changes no semantics (zeros are decided
+  correctly either way); it keeps edge crossings off model edges, where a normal blended
+  from two faces nudged vertices by about 3e-7 mm.
+
 ### v1: OpenSCAD's remaining operations, and the viewer
 
 - **The conformance harness.** Run OpenSCAD over its own test corpus to `.csg`. Read every
@@ -114,8 +153,15 @@ contouring, a reference picture, and the CLI.
 - **`import()`**: STL, OBJ and 3MF as polyhedra with a box tree over their triangles, and
   STEP through ImplicitCAM's exact evaluator (`solid3::Exact`). No other implicit tool can
   import STEP exactly.
-- **The viewer**, ported from ImplicitCAM's `icam-sim`: the sparse brick cache, clipmaps,
-  and exact in-cell ray hits, baked from the generated kernel. It is never meshed.
+- **The viewer**, ported from ImplicitCAM's `icam-sim` (its part cache, the caster and the
+  clipmap levels, behind a `FieldSource` trait): the sparse brick cache baked from the
+  generated kernel, exact in-cell ray hits, never meshed. The bake prunes per brick the way
+  Keeter's massively parallel rendering prunes per tile: each brick's kernel gets only the
+  operands whose 1-Lipschitz bound says they can matter there (icam-sim's stock cache
+  already bakes each brick from its own list of moves); today's kernel evaluates every
+  union operand at every point. Exact zeros go back to the CPU's `inside`. The cache's
+  thin-feature refinement needs a floor tied to the view, or CAD slivers left by
+  near-coincident faces (1e-13 mm) would be chased like CAM onion skins.
 - **3MF export** next to STL.
 
 ### v2: the language

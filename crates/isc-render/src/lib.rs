@@ -36,6 +36,41 @@ pub struct Image {
     pub steps: u64,
 }
 
+/// The first point along the ray where it enters material, and the field steps taken.
+///
+/// The ray steps by the field's value, never less than a quarter of a pixel's footprint,
+/// until it is inside (`Solid::inside`), then bisects back to the surface. It stops where
+/// it enters material, not where the field comes near zero: a skin a flush cut leaves
+/// reads zero without being material, and the ray passes through it.
+pub fn trace(s: &Solid, eye: V3, dir: V3, t0: f64, t1: f64, pixel: f64) -> (Option<V3>, u64) {
+    let mut steps = 0u64;
+    let mut t = t0;
+    let mut before = t0;
+    while t < t1 {
+        steps += 1;
+        let p = eye + dir * t;
+        let d = s.sd(p);
+        if d < 0.0 || (d == 0.0 && s.inside(p)) {
+            // Back to the surface, to a hundredth of the pixel's footprint there.
+            let (mut lo, mut hi) = (before, t);
+            let settle = t.max(1e-9) * pixel * 0.01;
+            while hi - lo > settle {
+                steps += 1;
+                let mid = 0.5 * (lo + hi);
+                if s.inside(eye + dir * mid) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return (Some(eye + dir * hi), steps);
+        }
+        before = t;
+        t += d.max(t.max(1e-9) * pixel * 0.25);
+    }
+    (None, steps)
+}
+
 pub fn render(s: &Solid, view: &View) -> Image {
     let bb = s.bounds();
     let (w, h) = (view.width, view.height);
@@ -65,20 +100,9 @@ pub fn render(s: &Solid, view: &View) -> Image {
                 let sx = (x as f64 + 0.5 - w as f64 / 2.0) * pixel;
                 let sy = (h as f64 / 2.0 - y as f64 - 0.5) * pixel;
                 let dir = (fwd + right * sx + up * sy).unit();
-                let mut t = (dist - radius).max(0.0);
-                let far = dist + radius;
-                let mut hit = None;
-                while t < far && steps < u64::MAX {
-                    steps += 1;
-                    let p = eye + dir * t;
-                    let d = s.sd(p);
-                    let eps = t * pixel * 0.25;
-                    if d < eps {
-                        hit = Some(p);
-                        break;
-                    }
-                    t += d.max(eps * 0.5);
-                }
+                let (hit, n) = trace(s, eye, dir, (dist - radius).max(0.0), dist + radius, pixel);
+                steps += n;
+                let t = hit.map_or(0.0, |p| (p - eye).len());
                 let c = match hit {
                     Some(p) => {
                         let n = s.normal(p, (t * pixel * 0.5).max(1e-9));
@@ -173,6 +197,18 @@ mod tests {
     #[test]
     fn crc_of_iend() {
         assert_eq!(crc32(b"IEND"), 0xae42_6082);
+    }
+
+    #[test]
+    fn rays_pass_through_skins() {
+        // A plate with a square hole cut flush with both faces: a ray down the hole's
+        // middle meets nothing; one beside it meets the plate's top.
+        let s = isc_field::read("difference() { cube(size = [10, 10, 2]); multmatrix([[1, 0, 0, 3], [0, 1, 0, 3], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = [4, 4, 2]); }", &Default::default()).unwrap().solid;
+        let down = V3::new(0.0, 0.0, -1.0);
+        let (hit, _) = trace(&s, V3::new(5.0, 5.0, 10.0), down, 0.0, 20.0, 1e-3);
+        assert!(hit.is_none(), "{hit:?}");
+        let (hit, _) = trace(&s, V3::new(1.0, 1.0, 10.0), down, 0.0, 20.0, 1e-3);
+        assert!((hit.unwrap().z - 2.0).abs() < 1e-9, "{hit:?}");
     }
 
     #[test]

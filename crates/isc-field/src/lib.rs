@@ -6,10 +6,14 @@
 //! - `lower`: from `isc_csg` calls to the tree.
 //! - `write`: the tree back to canonical CSG text, the field file.
 
+pub mod bounds;
 pub mod geom;
+pub mod inside;
 pub mod lower;
+pub mod mesh3;
 pub mod solid;
 pub mod write;
+pub mod zero;
 
 pub use geom::{Aabb, Affine, V2, V3};
 pub use lower::{lower, Model, Options};

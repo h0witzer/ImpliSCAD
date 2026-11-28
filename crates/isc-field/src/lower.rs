@@ -397,6 +397,76 @@ impl Cx<'_> {
                 };
                 Ok(Lowered::S3(revolve(shape).map_err(|m| err(c, m))?))
             }
+            "resize" => {
+                let newsize = match c.arg("newsize", 0) {
+                    Some(v @ Value::Vec(_)) => {
+                        let mut n = v.as_nums().ok_or_else(|| err(c, format!("newsize = {v}")))?;
+                        n.resize(3, 0.0);
+                        [n[0], n[1], n[2]]
+                    }
+                    Some(Value::Num(x)) => [*x, *x, *x],
+                    _ => [0.0; 3],
+                };
+                let flag_of = |v: &Value| match v {
+                    Value::Bool(b) => *b,
+                    Value::Num(x) => *x != 0.0,
+                    _ => false,
+                };
+                let auto = match c.arg("auto", 1) {
+                    Some(Value::Vec(v)) => {
+                        let mut a: Vec<bool> = v.iter().map(flag_of).collect();
+                        a.resize(3, false);
+                        [a[0], a[1], a[2]]
+                    }
+                    Some(v) => [flag_of(v); 3],
+                    None => [false; 3],
+                };
+                let inner = self.group(&c.children, Some(c))?;
+                let (probe, dims) = match &inner {
+                    Lowered::Empty => return Ok(Lowered::Empty),
+                    Lowered::S3(s) => (s.clone(), 3),
+                    Lowered::S2(s) => (Solid::Extrude { shape: Box::new(s.clone()), h: 1.0 }, 2),
+                };
+                let rough = probe.bounds();
+                let tol = rough.size().max_comp() / 256.0;
+                let (tight, certified) = crate::bounds::tight_report(&probe, tol).map_err(|m| err(c, m))?;
+                let size = tight.size();
+                let size = [size.x, size.y, size.z];
+                // OpenSCAD's rule: each axis asked for takes its new size; an axis not
+                // asked for keeps its size, or with `auto` takes the scale of the largest
+                // axis asked for. In 2D only x and y count.
+                let mut maxdim = 0;
+                for i in 1..dims {
+                    if newsize[i] > newsize[maxdim] {
+                        maxdim = i;
+                    }
+                }
+                let mut scale = [1.0; 3];
+                for i in 0..dims {
+                    if newsize[i] > 0.0 {
+                        if size[i] <= 0.0 {
+                            return Err(err(c, format!("the child has no extent along axis {i} to resize")));
+                        }
+                        scale[i] = newsize[i] / size[i];
+                    }
+                }
+                let autoscale = scale[maxdim];
+                for i in 0..dims {
+                    if auto[i] && newsize[i] <= 0.0 {
+                        scale[i] = autoscale;
+                    }
+                }
+                self.notes.push(if certified {
+                    format!("line {}: resize() measured its child (faces a cut shaped: certified to {tol:.1e} mm, then climbed to the surface)", c.line)
+                } else {
+                    format!("line {}: resize() measured its child by climbing to the surface; a flat face a cut left was not certified to {tol:.1e} mm", c.line)
+                });
+                Ok(match inner {
+                    Lowered::S3(s) => Lowered::S3(transform3(s, Affine { m: [[scale[0], 0.0, 0.0], [0.0, scale[1], 0.0], [0.0, 0.0, scale[2]]], t: V3::ZERO }).ok_or_else(|| err(c, "a zero scale"))?),
+                    Lowered::S2(s) => Lowered::S2(transform2(s, Affine2 { m: [[scale[0], 0.0], [0.0, scale[1]]], t: V2::new(0.0, 0.0) }).ok_or_else(|| err(c, "a zero scale"))?),
+                    Lowered::Empty => Lowered::Empty,
+                })
+            }
             name => {
                 if let Some((_, plan)) = PLANNED.iter().find(|(n, _)| *n == name) {
                     Err(err(c, format!("not in v0 ({plan})")))
@@ -723,6 +793,23 @@ mod tests {
         let e = lower(&isc_csg::parse("group() {\n hull() { sphere(r = 1); }\n}").unwrap(), &Options::default()).unwrap_err();
         assert_eq!(e.line, 2);
         assert!(e.message.contains("hull") && e.message.contains("v1"), "{e}");
+    }
+
+    #[test]
+    fn resize_follows_openscad() {
+        // x to 20 (a scale of 2), y follows x by auto, z untouched.
+        let m = model("resize(newsize = [20,0,0], auto = [0,1,0], convexity = 2) { sphere(r = 5); }");
+        let b = crate::bounds::tight(&m.solid, 0.05).unwrap();
+        assert!((b.size().x - 20.0).abs() < 1e-7 && (b.size().y - 20.0).abs() < 1e-7 && (b.size().z - 10.0).abs() < 1e-7, "{b:?}");
+        // The extent is the solid's, not its operands' boxes: a sphere cut in half.
+        let m = model("resize(newsize = [0,0,10]) difference() { sphere(r = 5); multmatrix([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 2.5], [0, 0, 0, 1]]) cube(size = 10, center = true); }");
+        let b = crate::bounds::tight(&m.solid, 0.05).unwrap();
+        // What is left is the cap below z = -2.5: 2.5 high, widest where it was cut.
+        assert!((b.size().z - 10.0).abs() < 1e-7 && (b.size().x - 2.0 * 18.75f64.sqrt()).abs() < 1e-7, "{b:?}");
+        // 2D.
+        let m = model("linear_extrude(height = 1) resize(newsize = [8, 0], auto = true) circle(r = 1);");
+        let b = crate::bounds::tight(&m.solid, 0.05).unwrap();
+        assert!((b.size().y - 8.0).abs() < 1e-7, "{b:?}");
     }
 
     #[test]
