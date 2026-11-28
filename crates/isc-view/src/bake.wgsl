@@ -27,7 +27,7 @@ struct Shape {
 struct Brick {
     // First node (xyz) and cell side (w).
     o: vec4<f32>,
-    // x first instruction, y instructions.
+    // x first instruction, y instructions, z the atlas slot its values go to.
     t: vec4<u32>,
 };
 
@@ -44,8 +44,11 @@ struct Params {
 @group(0) @binding(2) var<storage, read> ops: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> bricks: array<Brick>;
 @group(0) @binding(4) var<storage, read> params: Params;
+// The atlas: WORDS words a slot.
 @group(0) @binding(5) var<storage, read_write> words: array<u32>;
 @group(0) @binding(6) var<storage, read_write> flags: array<u32>;
+// The nodes left to the CPU: [0] how many, then (brick in the batch) * 1024 + node.
+@group(0) @binding(7) var<storage, read_write> rechecks: array<atomic<u32>>;
 
 var<workgroup> seen: atomic<u32>;
 
@@ -258,6 +261,18 @@ fn node(b: Brick, n: u32) -> f32 {
     return field(b.t.x, b.t.y, b.o.xyz + b.o.w * c);
 }
 
+// A node's stored value; a node left to the CPU is listed.
+fn stored(b: Brick, i: u32, n: u32) -> u32 {
+    let q = quantize(node(b, n));
+    if (q == 0x8000u) {
+        let at = atomicAdd(&rechecks[0], 1u) + 1u;
+        if (at < arrayLength(&rechecks)) {
+            atomicStore(&rechecks[at], i * 1024u + n);
+        }
+    }
+    return q;
+}
+
 @compute @workgroup_size(64)
 fn bake(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t: u32) {
     let i = wg.x + 65535u * wg.y;
@@ -269,14 +284,14 @@ fn bake(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
         let b = bricks[i];
         var s = 0u;
         for (var w = t; w < 365u; w += 64u) {
-            let lo = quantize(node(b, 2u * w));
+            let lo = stored(b, i, 2u * w);
             s |= seen_bits(lo);
             var hi = 0u;
             if (2u * w + 1u < 729u) {
-                hi = quantize(node(b, 2u * w + 1u));
+                hi = stored(b, i, 2u * w + 1u);
                 s |= seen_bits(hi);
             }
-            words[i * 365u + w] = lo | (hi << 16u);
+            words[b.t.z * 365u + w] = lo | (hi << 16u);
         }
         atomicOr(&seen, s);
     }

@@ -10,6 +10,7 @@
 
 pub mod cache;
 pub mod bake;
+pub mod store;
 pub mod gpu;
 pub mod source;
 pub mod window;
@@ -23,7 +24,7 @@ use crate::source::{FieldSource, Model, Read};
 
 /// One frame drawn offscreen, with what drew it (for checking).
 pub struct Shot {
-    pub cache: Cache<Model>,
+    pub cache: std::sync::Arc<Cache<Model>>,
     pub renderer: Renderer,
     pub cam: Camera,
     /// RGB rows from the top.
@@ -32,8 +33,12 @@ pub struct Shot {
     pub line: String,
 }
 
-/// One frame offscreen: the levels for the view baked, then drawn.
+/// One frame offscreen: the levels for the view baked, then drawn. Read on the GPU, the
+/// levels come from a store on the renderer's device (`store::Store`), as the window's do.
 pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), read: Read) -> Result<Shot, String> {
+    if read == Read::Gpu {
+        return shot_store(solid, cam, (w, h));
+    }
     let (device, queue, adapter) = gpu::headless()?;
     let cache = Cache::new(Model::new(solid, read));
     let b = cache.bounds();
@@ -78,7 +83,106 @@ pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), read: Read) -
         if dropped > 0 { format!("; the finest {dropped} left out for GPU memory") } else { String::new() },
         1e3 * draw
     );
-    Ok(Shot { cache, renderer: r, cam, rgb, line })
+    Ok(Shot { cache: std::sync::Arc::new(cache), renderer: r, cam, rgb, line })
+}
+
+fn shot_store(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32)) -> Result<Shot, String> {
+    let (device, queue, adapter) = gpu::headless()?;
+    let mut r = Renderer::new(device.clone(), queue.clone(), wgpu::TextureFormat::Rgba8Unorm);
+    let mut store = store::Store::new(solid, device, queue, adapter.clone(), 256 << 20)?;
+    let b = store.cache.bounds();
+    if b.is_empty() {
+        return Err("the model is empty".into());
+    }
+    r.attach(&store.map, &store.atlas, store.origin);
+    let cam = cam.unwrap_or_else(|| Camera::fit(b));
+    let t = std::time::Instant::now();
+    store.plan(cam.target, cam.pixel(h));
+    store.settle(|p| r.apply(p))?;
+    let bake = t.elapsed().as_secs_f64();
+    r.set_view(&cam, w, h);
+    let t = std::time::Instant::now();
+    let rgb = r.shot(w, h)?;
+    let draw = t.elapsed().as_secs_f64();
+    let s = store.stats;
+    let cells: Vec<String> = store.cells().iter().map(|h| format!("{h}")).collect();
+    let line = format!(
+        "{adapter}: {} levels (cells {} mm), {} bricks with values, {} baked in place on the GPU ({} on the CPU, {} nodes read again in double precision) in {bake:.2} s{}; a first frame of {w} x {h} with its setup and read back in {:.0} ms (`--bench` for frame time)",
+        cells.len(),
+        cells.join(", "),
+        s.held,
+        s.baked,
+        s.on_cpu,
+        s.rechecked,
+        if store.full() { "; the atlas is full, the finest levels short of bricks" } else { "" },
+        1e3 * draw
+    );
+    Ok(Shot { cache: store.cache.clone(), renderer: r, cam, rgb, line })
+}
+
+/// Drives a view as the window does, headless (M2 step 4's measure): from the fitted view,
+/// `steps` zooms by `factor` toward the model under the middle of the view, each planned and
+/// baked a step at a time with a frame drawn between steps. One line per zoom: how long to
+/// full detail here (steps and frames one after the other), bricks baked and found baked,
+/// and what a frame in the window can wait on while the view sharpens: the longest frame
+/// drawn meanwhile and the longest step's dispatch on the GPU. (The window's baker plans
+/// and does a step's CPU work on its own thread while frames go on.)
+pub fn drive(solid: Solid, (w, h): (u32, u32), steps: u32, factor: f64) -> Result<Vec<String>, String> {
+    let (device, queue, adapter) = gpu::headless()?;
+    let mut r = Renderer::new(device.clone(), queue.clone(), wgpu::TextureFormat::Rgba8Unorm);
+    let mut store = store::Store::new(solid, device, queue, adapter.clone(), 256 << 20)?;
+    let b = store.cache.bounds();
+    if b.is_empty() {
+        return Err("the model is empty".into());
+    }
+    r.attach(&store.map, &store.atlas, store.origin);
+    let mut cam = Camera::fit(b);
+    let mut out = vec![format!("{adapter}, {w} x {h}, zooms of {factor} toward the model under the middle of the view")];
+    for step in 0..=steps {
+        if step > 0 {
+            r.set_view(&cam, w, h);
+            let p = r.hit_at(&cam, w, h, w as f64 / 2.0, h as f64 / 2.0)?.unwrap_or(cam.target);
+            cam.target = p + (cam.target - p) * factor;
+            cam.dist *= factor;
+        }
+        store.stats.longest_bake = 0.0;
+        let before = store.stats;
+        let t0 = std::time::Instant::now();
+        store.plan(cam.target, cam.pixel(h));
+        let plan = t0.elapsed().as_secs_f64();
+        let mut last = std::time::Instant::now();
+        let mut longest = 0.0f64;
+        let mut frame = 0.0f64;
+        let mut frames = 0;
+        loop {
+            let n = store.step(store::STEP_BRICKS)?;
+            let p = store.publish();
+            r.apply(&p);
+            store.applied.store(p.gen, std::sync::atomic::Ordering::Release);
+            r.set_view(&cam, w, h);
+            frame = frame.max(r.bench(w, h, 0)? / 1e3);
+            frames += 1;
+            longest = longest.max(last.elapsed().as_secs_f64());
+            last = std::time::Instant::now();
+            if store.done() || (n == 0 && store.full()) {
+                break;
+            }
+        }
+        let s = store.stats;
+        out.push(format!(
+            "zoom {step}: full detail in {:.2} s ({frames} frames), {} bricks baked, {} found baked; plan {:.0} ms; longest frame while sharpening {:.0} ms, longest step on the GPU {:.0} ms (a frame in the window waits at most about their sum; here, steps and frames in turn, {:.0} ms between frames); {} levels, finest {} mm",
+            t0.elapsed().as_secs_f64(),
+            s.baked - before.baked,
+            s.reused - before.reused,
+            plan * 1e3,
+            frame * 1e3,
+            s.longest_bake * 1e3,
+            longest * 1e3,
+            store.cells().len(),
+            store.cells().first().copied().unwrap_or(0.0)
+        ));
+    }
+    Ok(out)
 }
 
 /// The caster against the exact field, ray by ray: each pixel's cached hit against the

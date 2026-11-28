@@ -76,6 +76,13 @@ impl Model {
     }
 }
 
+impl Model {
+    /// Below this, a value read in single precision is read again in double.
+    pub fn resolve(&self) -> f64 {
+        self.resolve
+    }
+}
+
 impl FieldSource for Model {
     fn bounds(&self) -> Aabb {
         self.solid.bounds()

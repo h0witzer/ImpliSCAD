@@ -283,6 +283,35 @@ precision on the full model, exact zeros by the zero rule (M0).
    a fixed slice of GPU time baking, nearest the target and coarse before fine, and draws
    with what is there. Measure: the longest frame while sharpening (target: none over
    33 ms) and the time from a zoom to full detail.
+   *Done 2026-11-28, with 3b* (`isc-view/src/store.rs`; the window's store baker). The
+   atlas lives on the renderer's device and the bake kernel writes each brick into its slot;
+   a word of flags a brick and the nodes left to double precision come back, their values
+   going in again through a small patch kernel. Bricks are kept by level and grid position:
+   a level placed anew bakes only the bricks it lacks. Bricks waiting are ABSENT in their
+   map and the caster reads the next coarser level across the coarser brick there, so a
+   sharpening view never shows a hole. Steps of 2,048 bricks, coarse levels first and
+   nearest the view's center first; maps published every 33 ms and when a view is whole;
+   air skips worked out once a placement (ABSENT counting as not air, which stays right as
+   bricks come) and again when a level is whole. A slot evicted is reused only after the
+   window has applied a publish that no longer draws it. A reload compares the tapes
+   (`Tape::changes`): with the same instructions, only bricks within a clamp of the changed
+   shapes' old and new boxes are dropped; a change with no box of its own (a slab or a 2D
+   shape), other instructions, or a moved model box drops everything.
+   Measured (`view --drive 5`: five zooms by half toward the model under the middle of a
+   1200 x 800 view, headless, steps and frames in turn): the plate reaches full detail in
+   0.16, 0.29, 0.48, 0.67, 0.80 and 0.64 s per zoom, finding 0, 11,907, 23,814, 29,362,
+   57,289 and 62,799 bricks already baked; the bracket in 0.34 to 0.65 s. A step takes 3 to
+   5 ms on the GPU (12 to 14 ms the first, with the pipeline's warm up). Frames drawn while
+   a view sharpens took 6 to 37 ms on the plate and 10 to 44 ms on the bracket: under the
+   33 ms target until the deepest zooms, where it is the frame itself, five to seven levels
+   stitched (M1's finding), not the bake. The window's baker plans (10 to 56 ms) and does a
+   step's CPU work off the window's thread. An edit moving one of the bracket's holes half a
+   millimetre drops 876 of 29,938 kept bricks and bakes 888, and every kept brick is, bit
+   for bit, what a fresh bake of the edited model holds (test). `view --shot --check` gives
+   the figures it gave before.
+   Still open: the frame cost of many levels at deep zooms; planning each placement anew
+   (descending a whole level) rather than scrolling it; and detail by distance from the
+   eye, next.
 5. **Later, measured first:** a 3D texture atlas so the march samples in hardware with the
    exact in-cell solve only in the last cell; a depth buffer out.
 

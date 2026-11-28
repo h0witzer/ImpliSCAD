@@ -203,6 +203,30 @@ impl Renderer {
         })
     }
 
+    /// Draws from a store's buffers (`store::Store`) from now on: its map and its atlas, in
+    /// the frame of `origin`. Nothing is drawn until the first `apply`.
+    pub fn attach(&mut self, map: &wgpu::Buffer, atlas: &wgpu::Buffer, origin: V3) {
+        self.origin = origin;
+        self.map = map.clone();
+        self.atlas = atlas.clone();
+        self.bind = Self::bind(&self.device, &self.layout, [&self.view, &self.levels, &self.map, &self.atlas]);
+        self.queue.write_buffer(&self.levels, 0, bytemuck::bytes_of(&LevelsU::zeroed()));
+    }
+
+    /// Writes a store's publish: the maps that changed, then the levels (finest first).
+    pub fn apply(&mut self, p: &crate::store::Publish) {
+        for (offset, m) in &p.maps {
+            self.queue.write_buffer(&self.map, *offset as u64 * 4, bytemuck::cast_slice(m));
+        }
+        let mut u = LevelsU::zeroed();
+        let n = p.levels.len().min(MAX_LEVELS);
+        u.count = [n as u32, 0, 0, 0];
+        for (i, lv) in p.levels.iter().take(n).enumerate() {
+            u.level[i] = LevelU { lo: f4(lv.lo - self.origin, lv.h), dims: [lv.nb[0], lv.nb[1], lv.nb[2], lv.offset], at: [0; 4] };
+        }
+        self.queue.write_buffer(&self.levels, 0, bytemuck::bytes_of(&u));
+    }
+
     /// Draws these levels (finest first), in the frame of `origin`, as many as fit the
     /// budget: counted from the coarsest, which covers the whole model, so a view that
     /// does not fit loses its finest detail, never its coverage. Returns how many levels

@@ -35,12 +35,15 @@ use crate::source::FieldSource;
 /// Cells to a brick's side, and nodes.
 pub const B: i64 = 8;
 pub const NB: i64 = B + 1;
-const NODES: usize = (NB * NB * NB) as usize;
+pub const NODES: usize = (NB * NB * NB) as usize;
 /// 32-bit words to a brick's values: 9 x 9 x 9 of them, two to a word.
 pub const WORDS: usize = 365;
 /// Brick map entries with no values.
 pub const AIR: u32 = u32::MAX;
 pub const SOLID: u32 = u32::MAX - 1;
+/// A brick the level does not have yet (`store`): the caster reads the next coarser level
+/// there.
+pub const ABSENT: u32 = u32::MAX - 2;
 /// Air with `SKIP | k`: the nearest brick that is not air is k bricks off (Chebyshev,
 /// 2 <= k <= 255), so the k - 1 bricks all round are air and a ray can cross them at once.
 pub const SKIP: u32 = 0xffff_0000;
@@ -84,7 +87,7 @@ impl Level {
 }
 
 #[derive(Clone)]
-enum Brick {
+pub enum Brick {
     Air,
     Solid,
     /// Shared, so keeping a brick costs no copy.
@@ -93,7 +96,7 @@ enum Brick {
 
 impl Brick {
     /// The brick of these stored node values.
-    fn of(q: &[i16]) -> Brick {
+    pub fn of(q: &[i16]) -> Brick {
         if q.iter().all(|&x| x == 32767) {
             Brick::Air
         } else if q.iter().all(|&x| x == -32767) {
@@ -108,11 +111,26 @@ impl Brick {
     }
 }
 
+/// A level split coarse to fine (`Cache::descend`).
+pub struct Descent {
+    /// The brick map: boxes decided whole are AIR or SOLID; the bricks in `read` are AIR
+    /// until read.
+    pub map: Vec<u32>,
+    /// The bricks whose nodes must be read.
+    pub read: Vec<[i64; 3]>,
+    /// The tape made for each of them, with a tape.
+    pub tapes: HashMap<[i64; 3], Arc<Vec<Op>>>,
+    /// The level's first brick on the grid every placement of it shares.
+    pub g0: [i64; 3],
+    /// Boxes looked at.
+    pub boxes: usize,
+}
+
 /// The tape made for a box of bricks (None without a tape, or for a box decided whole).
 type BoxTape = Option<Arc<Vec<Op>>>;
 
 /// A brick's node n, from its first node and cell side.
-fn node_at(first: V3, h: f64, n: usize) -> V3 {
+pub fn node_at(first: V3, h: f64, n: usize) -> V3 {
     let (x, y, z) = ((n as i64) % NB, (n as i64 / NB) % NB, n as i64 / (NB * NB));
     first + V3::new(h * x as f64, h * y as f64, h * z as f64)
 }
@@ -170,7 +188,7 @@ pub fn levels_for(b: Aabb, at: V3, pixel: f64, floor: i32) -> Vec<(i32, V3, [i64
 /// the chessboard distance transform, two passes over the 26 neighbors (exact for that
 /// distance). Bricks past the map's edge do not count: the caster leaves the level there.
 /// (icam_sweep::cache::skips.)
-fn skips(map: &mut [u32], nb: [i64; 3]) {
+pub fn skips(map: &mut [u32], nb: [i64; 3]) {
     let at = |x: i64, y: i64, z: i64| (x + nb[0] * (y + nb[1] * z)) as usize;
     let mut d: Vec<u8> = map.iter().map(|&x| if x == AIR { 255 } else { 0 }).collect();
     let before: Vec<[i64; 3]> = (-1..=1).flat_map(|z| (-1..=1).flat_map(move |y| (-1..=1).map(move |x| [x, y, z]))).filter(|o| (o[2], o[1], o[0]) < (0, 0, 0)).collect();
@@ -245,17 +263,14 @@ impl<S: FieldSource> Cache<S> {
     }
 
     /// The level of cells of side 2^e with `nb` bricks from the node `lo` (a placement
-    /// `place` made).
-    pub fn level(&self, e: i32, lo: V3, nb: [i64; 3]) -> (Level, Baked) {
-        let t0 = std::time::Instant::now();
+    /// `place` made), split coarse to fine: the map with every box decided whole marked AIR
+    /// or SOLID (the rest AIR, to be overwritten), the bricks whose nodes must be read, and,
+    /// with a tape, the tape made for each of them.
+    pub fn descend(&self, e: i32, lo: V3, nb: [i64; 3]) -> Descent {
         let h = 2f64.powi(e);
         let side = B as f64 * h;
         let clamp = clamp_of(h);
-        let mut report = Baked::default();
-        if self.bounds.is_empty() {
-            let n = (nb[0] * nb[1] * nb[2]) as usize;
-            return (Level { e, h, lo, nb, map: vec![AIR; n], atlas: Vec::new() }, report);
-        }
+        let mut boxes_seen = 0;
         // The level's first brick on the grid every placement of it shares.
         let o = self.bounds.min - V3::new(h, h, h);
         let g0 = [((lo.x - o.x) / side).round() as i64, ((lo.y - o.y) / side).round() as i64, ((lo.z - o.z) / side).round() as i64];
@@ -282,7 +297,7 @@ impl<S: FieldSource> Cache<S> {
         let mut read: Vec<[i64; 3]> = Vec::new();
         let mut tapes: HashMap<[i64; 3], Arc<Vec<Op>>> = HashMap::new();
         while !boxes.is_empty() {
-            report.boxes += boxes.len();
+            boxes_seen += boxes.len();
             // Each box of bricks [a, a + size), grown by the clamp: decided whole when its
             // field stays beyond the clamp, and, with a tape, given the tape made for it
             // (`isc_tape::Tape::specialize`: settled is decided, as the bound alone decides).
@@ -336,6 +351,35 @@ impl<S: FieldSource> Cache<S> {
             size /= 2;
         }
 
+        let _ = (side, clamp);
+        Descent { map, read, tapes, g0, boxes: boxes_seen }
+    }
+
+    /// A node's stored value read in double precision from `ops` (a tape made for its
+    /// brick), exact zeros by the zero rule (`isc_tape::Tape::lone_zero`, else the model's).
+    pub fn stored(&self, t: &isc_tape::Tape, ops: &[Op], p: V3, clamp: f64, regs: &mut Vec<f64>) -> i16 {
+        let v = t.eval_ops(ops, p, regs);
+        quantize(v, clamp, || t.lone_zero(ops, regs).unwrap_or_else(|| self.src.inside(p)))
+    }
+
+    /// The level of cells of side 2^e with `nb` bricks from the node `lo` (a placement
+    /// `place` made).
+    pub fn level(&self, e: i32, lo: V3, nb: [i64; 3]) -> (Level, Baked) {
+        let t0 = std::time::Instant::now();
+        let h = 2f64.powi(e);
+        let side = B as f64 * h;
+        let clamp = clamp_of(h);
+        let mut report = Baked::default();
+        if self.bounds.is_empty() {
+            let n = (nb[0] * nb[1] * nb[2]) as usize;
+            return (Level { e, h, lo, nb, map: vec![AIR; n], atlas: Vec::new() }, report);
+        }
+        let Descent { mut map, read, tapes, g0, boxes } = self.descend(e, lo, nb);
+        let tape = self.src.tape();
+        report.boxes = boxes;
+        let first = |b: [i64; 3]| lo + V3::new(side * b[0] as f64, side * b[1] as f64, side * b[2] as f64);
+        let at = |b: [i64; 3]| (b[0] + nb[0] * (b[1] + nb[1] * b[2])) as usize;
+
         // The bricks: kept ones as they were, the rest read in one batch.
         let name = |b: [i64; 3]| (e, [b[0] + g0[0], b[1] + g0[1], b[2] + g0[2]]);
         // Kept bricks are copied out now: the store may start again before this level is
@@ -373,10 +417,7 @@ impl<S: FieldSource> Cache<S> {
                 let q: Vec<i16> = (0..NODES)
                     .map(|n| {
                         let p = node_at(p0, h, n);
-                        {
-                            let v = t.eval_ops(ops, p, regs);
-                            quantize(v, clamp, || t.lone_zero(ops, regs).unwrap_or_else(|| self.src.inside(p)))
-                        }
+self.stored(t, ops, p, clamp, regs)
                     })
                     .collect();
                 Brick::of(&q)
@@ -416,10 +457,7 @@ impl<S: FieldSource> Cache<S> {
                                     if x == crate::bake::RECHECK {
                                         again += 1;
                                         let p = node_at(p0, h, n);
-                                        {
-                            let v = t.eval_ops(ops, p, regs);
-                            quantize(v, clamp, || t.lone_zero(ops, regs).unwrap_or_else(|| self.src.inside(p)))
-                        }
+                self.stored(t, ops, p, clamp, regs)
                                     } else {
                                         x as i16
                                     }

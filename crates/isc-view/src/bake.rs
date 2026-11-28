@@ -1,8 +1,8 @@
-//! Bricks read on the GPU from their own tapes (M2 step 3a, docs/ROADMAP.md): the model's
-//! shapes uploaded once, each batch of bricks sent as a corner and a tape, read by one fixed
-//! interpreter (`bake.wgsl`), and packed there. Only the packed words and a word of flags per
-//! brick come back. Writing into the drawing atlas in place comes with the bricks kept on the
-//! GPU (step 3b, with step 4).
+//! Bricks read on the GPU from their own tapes (M2 steps 3 and 4, docs/ROADMAP.md): the
+//! model's shapes uploaded once, each batch of bricks sent as a corner, a tape and a slot,
+//! read by one fixed interpreter (`bake.wgsl`) and packed into the atlas in place. A word of
+//! flags per brick comes back, and the list of nodes it leaves to the CPU (within single
+//! precision of zero), whose values go back through `patch`.
 
 use bytemuck::{Pod, Zeroable};
 use isc_field::geom::V3;
@@ -13,8 +13,8 @@ use crate::cache::WORDS;
 
 /// The longest tape the interpreter takes (`REGS` in bake.wgsl).
 pub const MAX_OPS: usize = 64;
-/// Bricks in one dispatch.
-const BATCH: usize = 32768;
+/// Bricks in one dispatch, at most.
+pub const BATCH: usize = 16384;
 /// Flags: a node not stored as full air, one not as full material, one marked for the CPU.
 pub const NOT_AIR: u32 = 1;
 pub const NOT_SOLID: u32 = 2;
@@ -47,6 +47,8 @@ pub struct GpuBake {
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    patcher: wgpu::ComputePipeline,
+    patch_layout: wgpu::BindGroupLayout,
     shapes: wgpu::Buffer,
     tables: wgpu::Buffer,
     pub adapter: String,
@@ -57,6 +59,32 @@ pub struct Baked {
     pub words: Vec<u32>,
     pub flags: Vec<u32>,
 }
+
+/// Bricks baked into an atlas: a flags word each, and the nodes left to the CPU, as
+/// (brick, node).
+pub struct Placed {
+    pub flags: Vec<u32>,
+    pub rechecks: Vec<(u32, u32)>,
+}
+
+/// Writes words of an atlas in place, each (word, mask, bits, 1): word = word & !mask | bits.
+const PATCH: &str = r#"
+@group(0) @binding(0) var<storage, read_write> words: array<u32>;
+@group(0) @binding(1) var<storage, read> patches: array<vec4<u32>>;
+
+@compute @workgroup_size(64)
+fn write_words(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + 65535u * 64u * id.y;
+    if (i >= arrayLength(&patches)) {
+        return;
+    }
+    let p = patches[i];
+    if (p.w == 0u) {
+        return;
+    }
+    words[p.x] = (words[p.x] & ~p.y) | p.z;
+}
+"#;
 
 fn f(x: f64) -> f32 {
     if x.is_finite() {
@@ -159,7 +187,7 @@ fn storage(dev: &wgpu::Device, label: &str, data: &[u8]) -> wgpu::Buffer {
     if bytes.len() < 16 {
         bytes.resize(16, 0);
     }
-    dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: &bytes, usage: wgpu::BufferUsages::STORAGE })
+    dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: &bytes, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC })
 }
 
 fn entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -171,72 +199,154 @@ fn entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// Reads a buffer's first `size` bytes back (one submit, waited for).
+/// Reads `size` bytes of `src` from `offset` back (one submit, waited for).
+pub fn read_range(dev: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer, offset: u64, size: u64) -> Result<Vec<u8>, String> {
+    let back = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("read back"), size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read back") });
+    enc.copy_buffer_to_buffer(src, offset, &back, 0, size);
+    queue.submit([enc.finish()]);
+    back.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    dev.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(60)) }).map_err(|e| format!("GPU did not finish: {e}"))?;
+    let data = back.slice(..).get_mapped_range().map_err(|e| format!("GPU results: {e:?}"))?.to_vec();
+    Ok(data)
+}
+
+fn read_back(dev: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer, size: u64) -> Result<Vec<u8>, String> {
+    let size = size.max(4).next_multiple_of(4);
+    let back = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("read back"), size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read back") });
+    enc.copy_buffer_to_buffer(src, 0, &back, 0, size);
+    queue.submit([enc.finish()]);
+    back.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    dev.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(60)) }).map_err(|e| format!("GPU did not finish: {e}"))?;
+    let data = back.slice(..).get_mapped_range().map_err(|e| format!("GPU results: {e:?}"))?.to_vec();
+    Ok(data)
+}
+
 impl GpuBake {
     /// The interpreter on a GPU of its own, with the model's shapes uploaded.
     pub fn new(tape: &Tape) -> Result<GpuBake, String> {
         let (device, queue, adapter) = crate::gpu::headless()?;
+        GpuBake::on(device, queue, adapter, tape)
+    }
+
+    /// The interpreter on this device (the renderer's, so bricks go straight into the atlas
+    /// it draws from), with the model's shapes uploaded.
+    pub fn on(device: wgpu::Device, queue: wgpu::Queue, adapter: String, tape: &Tape) -> Result<GpuBake, String> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bake"), source: wgpu::ShaderSource::Wgsl(include_str!("bake.wgsl").into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bake"),
-            entries: &[entry(0, true), entry(1, true), entry(2, true), entry(3, true), entry(4, true), entry(5, false), entry(6, false)],
+            entries: &[entry(0, true), entry(1, true), entry(2, true), entry(3, true), entry(4, true), entry(5, false), entry(6, false), entry(7, false)],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("bake"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("bake"), layout: Some(&pl), module: &module, entry_point: Some("bake"), compilation_options: Default::default(), cache: None });
+        let pmodule = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("patch"), source: wgpu::ShaderSource::Wgsl(PATCH.into()) });
+        let patch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("patch"), entries: &[entry(0, false), entry(1, true)] });
+        let ppl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("patch"), bind_group_layouts: &[Some(&patch_layout)], immediate_size: 0 });
+        let patcher = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("patch"), layout: Some(&ppl), module: &pmodule, entry_point: Some("write_words"), compilation_options: Default::default(), cache: None });
         if let Some(e) = pollster::block_on(scope.pop()) {
             return Err(format!("the bake kernel: {e}"));
         }
         let (shapes, tables) = pack(tape);
         let shapes = storage(&device, "shapes", bytemuck::cast_slice(&shapes));
         let tables = storage(&device, "tables", bytemuck::cast_slice(&tables));
-        Ok(GpuBake { device, queue, pipeline, layout, shapes, tables, adapter })
+        Ok(GpuBake { device, queue, pipeline, layout, patcher, patch_layout, shapes, tables, adapter })
+    }
+
+    /// Bricks of cells of side h from these first nodes, each read from its tape (at most
+    /// `MAX_OPS` instructions) into its slot of `atlas`: F over `clamp` in 16 bits,
+    /// `RECHECK` within `resolve` of zero (those nodes listed). At most `BATCH` bricks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bake_into(&self, atlas: &wgpu::Buffer, origins: &[V3], tapes: &[&[Op]], slots: &[u32], h: f64, clamp: f64, resolve: f64) -> Result<Placed, String> {
+        let dev = &self.device;
+        let n = origins.len();
+        assert!(n <= BATCH && tapes.len() == n && slots.len() == n);
+        if n == 0 {
+            return Ok(Placed { flags: Vec::new(), rechecks: Vec::new() });
+        }
+        let mut ops: Vec<[u32; 4]> = Vec::new();
+        let bricks: Vec<BrickG> = origins
+            .iter()
+            .zip(tapes)
+            .zip(slots)
+            .map(|((o, t), &slot)| {
+                let first = ops.len() as u32;
+                ops.extend(t.iter().map(op_words));
+                BrickG { o: [o.x as f32, o.y as f32, o.z as f32, h as f32], t: [first, t.len() as u32, slot, 0] }
+            })
+            .collect();
+        let params: [u32; 4] = [(clamp as f32).to_bits(), (resolve as f32).to_bits(), n as u32, 0];
+        let (ob, bb, pb) = (storage(dev, "ops", bytemuck::cast_slice(&ops)), storage(dev, "bricks", bytemuck::cast_slice(&bricks)), storage(dev, "params", bytemuck::cast_slice(&params)));
+        let fb = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("flags"), size: (n * 4).max(16) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        // Room for every node, the count first.
+        let rb = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("rechecks"), size: ((n * crate::cache::NODES + 1) * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        self.queue.write_buffer(&rb, 0, &[0u8; 4]);
+        let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bake"),
+            layout: &self.layout,
+            entries: &[&self.shapes, &self.tables, &ob, &bb, &pb, atlas, &fb, &rb].iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect::<Vec<_>>(),
+        });
+        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bake") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("bake"), timestamp_writes: None });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups((n as u32).min(65535), (n as u32).div_ceil(65535), 1);
+        }
+        self.queue.submit([enc.finish()]);
+        let flags = bytemuck::cast_slice::<u8, u32>(&read_back(dev, &self.queue, &fb, (n * 4) as u64)?)[..n].to_vec();
+        let count = bytemuck::cast_slice::<u8, u32>(&read_back(dev, &self.queue, &rb, 4)?)[0] as usize;
+        let rechecks = if count == 0 {
+            Vec::new()
+        } else {
+            let raw = read_back(dev, &self.queue, &rb, ((count + 1) * 4) as u64)?;
+            bytemuck::cast_slice::<u8, u32>(&raw)[1..=count].iter().map(|&x| (x / 1024, x % 1024)).collect()
+        };
+        Ok(Placed { flags, rechecks })
+    }
+
+    /// Writes these words of `atlas` in place: (word, mask, bits) each.
+    pub fn patch(&self, atlas: &wgpu::Buffer, patches: &[(u32, u32, u32)]) {
+        if patches.is_empty() {
+            return;
+        }
+        let rows: Vec<[u32; 4]> = patches.iter().map(|&(w, m, b)| [w, m, b, 1]).collect();
+        let pb = storage(&self.device, "patches", bytemuck::cast_slice(&rows));
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("patch"),
+            layout: &self.patch_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: atlas.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: pb.as_entire_binding() }],
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("patch") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("patch"), timestamp_writes: None });
+            pass.set_pipeline(&self.patcher);
+            pass.set_bind_group(0, &bind, &[]);
+            let groups = (rows.len() as u32).div_ceil(64);
+            pass.dispatch_workgroups(groups.min(65535), groups.div_ceil(65535), 1);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
+    /// Writes a whole brick's words into its slot of `atlas` (a brick read on the CPU).
+    pub fn write(&self, atlas: &wgpu::Buffer, slot: u32, words: &[u32]) {
+        self.queue.write_buffer(atlas, slot as u64 * (WORDS * 4) as u64, bytemuck::cast_slice(words));
     }
 
     /// Bricks of cells of side h from these first nodes, each read from its tape (at most
     /// `MAX_OPS` instructions): F over `clamp` in 16 bits, `RECHECK` within `resolve` of
-    /// zero.
+    /// zero, read back (for the CPU's cache, `Cache::level`).
     pub fn bake(&self, origins: &[V3], tapes: &[&[Op]], h: f64, clamp: f64, resolve: f64) -> Result<Baked, String> {
         let mut out = Baked { words: Vec::with_capacity(origins.len() * WORDS), flags: Vec::with_capacity(origins.len()) };
-        let dev = &self.device;
         for (os, ts) in origins.chunks(BATCH).zip(tapes.chunks(BATCH)) {
-            let mut ops: Vec<[u32; 4]> = Vec::new();
-            let bricks: Vec<BrickG> = os
-                .iter()
-                .zip(ts)
-                .map(|(o, t)| {
-                    let first = ops.len() as u32;
-                    ops.extend(t.iter().map(op_words));
-                    BrickG { o: [o.x as f32, o.y as f32, o.z as f32, h as f32], t: [first, t.len() as u32, 0, 0] }
-                })
-                .collect();
-            let params: [u32; 4] = [(clamp as f32).to_bits(), (resolve as f32).to_bits(), os.len() as u32, 0];
-            let (ob, bb, pb) = (storage(dev, "ops", bytemuck::cast_slice(&ops)), storage(dev, "bricks", bytemuck::cast_slice(&bricks)), storage(dev, "params", bytemuck::cast_slice(&params)));
-            let (wsize, fsize) = ((os.len() * WORDS * 4) as u64, (os.len() * 4).max(16) as u64);
-            let make = |label: &str, size: u64, usage: wgpu::BufferUsages| dev.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
-            let (wb, fb) = (make("words", wsize, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC), make("flags", fsize, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
-            let (wr, fr) = (make("words back", wsize, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST), make("flags back", fsize, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST));
-            let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bake"),
-                layout: &self.layout,
-                entries: &[&self.shapes, &self.tables, &ob, &bb, &pb, &wb, &fb].iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect::<Vec<_>>(),
-            });
-            let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bake") });
-            {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("bake"), timestamp_writes: None });
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &bind, &[]);
-                let n = os.len() as u32;
-                pass.dispatch_workgroups(n.min(65535), n.div_ceil(65535), 1);
-            }
-            enc.copy_buffer_to_buffer(&wb, 0, &wr, 0, wsize);
-            enc.copy_buffer_to_buffer(&fb, 0, &fr, 0, fsize);
-            self.queue.submit([enc.finish()]);
-            wr.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-            fr.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-            dev.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(60)) }).map_err(|e| format!("GPU did not finish: {e}"))?;
-            out.words.extend_from_slice(bytemuck::cast_slice::<u8, u32>(&wr.slice(..).get_mapped_range().map_err(|e| format!("GPU results: {e:?}"))?));
-            let flags = fr.slice(..).get_mapped_range().map_err(|e| format!("GPU results: {e:?}"))?;
-            out.flags.extend_from_slice(&bytemuck::cast_slice::<u8, u32>(&flags)[..os.len()]);
+            let size = (os.len() * WORDS * 4) as u64;
+            let atlas = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("words"), size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+            let slots: Vec<u32> = (0..os.len() as u32).collect();
+            let placed = self.bake_into(&atlas, os, ts, &slots, h, clamp, resolve)?;
+            out.words.extend_from_slice(bytemuck::cast_slice::<u8, u32>(&read_back(&self.device, &self.queue, &atlas, size)?));
+            out.flags.extend(placed.flags);
         }
         Ok(out)
     }

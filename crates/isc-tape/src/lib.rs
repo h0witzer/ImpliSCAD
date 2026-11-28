@@ -107,7 +107,103 @@ impl Shape {
     }
 }
 
+impl Shape {
+    /// Whether two shapes read the same everywhere: the same kind, numbers, map and
+    /// divisor (tables compared entry by entry).
+    pub fn same(&self, o: &Shape) -> bool {
+        if self.map != o.map || self.div != o.div || self.bounding != o.bounding {
+            return false;
+        }
+        match (&self.kind, &o.kind) {
+            (Kind::Sphere { r: a }, Kind::Sphere { r: b }) => a == b,
+            (Kind::Cuboid { half: a }, Kind::Cuboid { half: b }) => a == b,
+            (Kind::Frustum { h, r1, r2 }, Kind::Frustum { h: h2, r1: s1, r2: s2 }) => h == h2 && r1 == s1 && r2 == s2,
+            (Kind::Polyhedron(a), Kind::Polyhedron(b)) => a.points == b.points && a.tris == b.tris,
+            (Kind::Slab { h: a }, Kind::Slab { h: b }) => a == b,
+            (Kind::Plane { lift, map2, div2, shape }, Kind::Plane { lift: l2, map2: m2, div2: d2, shape: s2 }) => lift == l2 && map2 == m2 && div2 == d2 && same2(shape, s2),
+            _ => false,
+        }
+    }
+
+    /// A box in world coordinates holding where the shape reads at or below zero, or None
+    /// where that is unbounded (a slab, a 2D shape lifted into 3D: bounded only by the
+    /// extrusion or revolution they are part of).
+    pub fn bounds(&self) -> Option<Aabb> {
+        let local = match &self.kind {
+            Kind::Sphere { r } => Aabb::new(V3::new(-r, -r, -r), V3::new(*r, *r, *r)),
+            Kind::Cuboid { half } => Aabb::new(-*half, *half),
+            Kind::Frustum { h, r1, r2 } => {
+                let r = r1.max(*r2);
+                Aabb::new(V3::new(-r, -r, 0.0), V3::new(r, r, *h))
+            }
+            Kind::Polyhedron(m) => m.bounds,
+            Kind::Slab { .. } | Kind::Plane { .. } => return None,
+        };
+        Some(self.map.inverse()?.bounds(local))
+    }
+}
+
+fn same2(a: &Shape2, b: &Shape2) -> bool {
+    match (a, b) {
+        (Shape2::Circle { r: x }, Shape2::Circle { r: y }) => x == y,
+        (Shape2::Rect { half: x }, Shape2::Rect { half: y }) => x.x == y.x && x.y == y.y,
+        (Shape2::Polygon(x), Shape2::Polygon(y)) => x.points.len() == y.points.len() && x.points.iter().zip(&y.points).all(|(p, q)| p.x == q.x && p.y == q.y) && x.paths == y.paths,
+        (Shape2::Edges(x), Shape2::Edges(y)) => x.edges.len() == y.edges.len() && x.edges.iter().zip(&y.edges).all(|(p, q)| (0..2).all(|i| p[i].x == q[i].x && p[i].y == q[i].y)),
+        _ => false,
+    }
+}
+
+/// What a reload changed (`Tape::changes`).
+#[derive(Clone, Debug)]
+pub enum Changes {
+    /// Nothing.
+    None,
+    /// The same instructions with some shapes swapped for others: stored values (clamped
+    /// at c) can change only within c of these boxes, the old shapes' and the new ones'.
+    Boxes(Vec<Aabb>),
+    /// Anything else: assume every value changed.
+    All,
+}
+
 impl Tape {
+    /// What changed from `old` to this tape. With the same instructions (the same
+    /// operations on the same operands, shapes aside), each shape that differs is a leaf
+    /// swapped for another; min, max, negation and extrusion are monotone, so where both
+    /// leaves read at or above c (or both at or below -c) the model's value stays beyond the
+    /// window on the same side and its stored value is the same. Both read below c only
+    /// within c of their boxes (or inside them). A shape with no box of its own (a slab or
+    /// a 2D shape) makes it `All`.
+    pub fn changes(&self, old: &Tape) -> Changes {
+        let same_ops = self.ops.len() == old.ops.len()
+            && self.shapes.len() == old.shapes.len()
+            && self.ops.iter().zip(&old.ops).all(|(a, b)| match (a, b) {
+                (Op::Shape(x), Op::Shape(y)) => x == y,
+                (Op::Const(x), Op::Const(y)) => x.to_bits() == y.to_bits(),
+                _ => a == b,
+            });
+        if !same_ops {
+            return Changes::All;
+        }
+        let mut boxes = Vec::new();
+        for (a, b) in self.shapes.iter().zip(&old.shapes) {
+            if a.same(b) {
+                continue;
+            }
+            match (a.bounds(), b.bounds()) {
+                (Some(x), Some(y)) => {
+                    boxes.push(x);
+                    boxes.push(y);
+                }
+                _ => return Changes::All,
+            }
+        }
+        if boxes.is_empty() {
+            Changes::None
+        } else {
+            Changes::Boxes(boxes)
+        }
+    }
+
     /// The model's tape.
     pub fn new(s: &Solid) -> Tape {
         let mut t = Tape::default();

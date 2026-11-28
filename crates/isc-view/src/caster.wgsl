@@ -62,6 +62,9 @@ struct Levels {
 
 const AIR: u32 = 0xffffffffu;
 const SOLID: u32 = 0xfffffffeu;
+// A brick this level does not have (not baked yet, or left to another level): the ray
+// reads the next coarser level there.
+const ABSENT: u32 = 0xfffffffdu;
 const SKIP: u32 = 0xffff0000u;
 const WORDS: u32 = 365u;
 const BIG: f32 = 1e30;
@@ -74,6 +77,9 @@ const SMOOTH_PX: f32 = 16.0;
 // The brick of the last hit `walk` returned: its slot (AIR for none) and first node.
 var<private> hit_slot: u32;
 var<private> hit_base: vec3<f32>;
+// Where `walk` met an ABSENT brick: the span [absent_from, absent_to] along the ray.
+var<private> absent_from: f32;
+var<private> absent_to: f32;
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
@@ -269,7 +275,8 @@ fn entry_at(lv: Level, cell: vec3<i32>) -> u32 {
     return entry;
 }
 
-// The first hit in level k between t0 and t1: (t, normal), t < 0 when none.
+// The first hit in level k between t0 and t1: (t, normal), t = -1 when none, t = -2 when
+// the ray reaches a brick the level does not have (`absent_from`, `absent_to`).
 fn walk(k: u32, o: vec3<f32>, d: vec3<f32>, inv: vec3<f32>, t0: f32, t1: f32) -> vec4<f32> {
     let lv = L.level[k];
     let h = lv.lo.w;
@@ -291,6 +298,11 @@ fn walk(k: u32, o: vec3<f32>, d: vec3<f32>, inv: vec3<f32>, t0: f32, t1: f32) ->
         }
         let entry = entry_at(lv, cell);
         let t_out = min(min(min(tmax.x, tmax.y), tmax.z), t1);
+        if (entry == ABSENT) {
+            absent_from = t;
+            absent_to = t_out;
+            return vec4<f32>(-2.0, 0.0, 0.0, 0.0);
+        }
         if (entry >= SKIP && entry < SOLID) {
             // Air for (entry & 255) - 1 bricks all round: on to where the ray leaves that cube.
             let r = f32((entry & 255u) - 1u);
@@ -377,35 +389,67 @@ fn trace_ray(ndc: vec2<f32>) -> Hit {
         leave[i] = select(-BIG, s.y, ok);
         t = min(t, enter[i]);
     }
-    for (var piece = 0u; piece < 64u && t < BIG; piece++) {
+    // Levels finer than `floor_k` are passed over until `floor_t`: a finer level lacked the
+    // brick there (ABSENT).
+    var floor_k = 0u;
+    var floor_t = -BIG;
+    for (var piece = 0u; piece < 128u && t < BIG; piece++) {
         let past = t + max(abs(t), 1.0) * 1e-6;
-        // The finest level holding the ray just past t.
+        if (past >= floor_t) {
+            floor_k = 0u;
+        }
+        // The finest level allowed holding the ray just past t.
         var k = n;
-        for (var i = 0u; i < n; i++) {
+        for (var i = floor_k; i < n; i++) {
             if (enter[i] <= past && past < leave[i]) {
                 k = i;
                 break;
             }
         }
         if (k == n) {
-            // Between levels: on to the next one the ray enters.
+            // Between levels: on to the next one the ray enters, or to where finer levels
+            // are allowed again.
             var next = BIG;
             for (var i = 0u; i < n; i++) {
                 if (enter[i] > past) {
                     next = min(next, enter[i]);
                 }
             }
+            if (floor_k > 0u) {
+                next = min(next, floor_t);
+            }
             t = next;
             continue;
         }
-        // The piece ends where level k does, or where a finer one begins.
+        // The piece ends where level k does, where a finer one begins, or where finer
+        // levels are allowed again.
         var t1 = leave[k];
         for (var i = 0u; i < k; i++) {
             if (enter[i] > past) {
                 t1 = min(t1, enter[i]);
             }
         }
+        if (floor_k > 0u) {
+            t1 = min(t1, max(floor_t, past));
+        }
         let r = walk(k, o, d, inv, t, t1);
+        if (r.x == -2.0) {
+            // Level k lacks this brick: read the coarser levels across it, out to where the
+            // ray leaves the next coarser level's brick (its neighbors in level k are likely
+            // missing too while a view sharpens, and turning back for each costs a frame).
+            floor_k = k + 1u;
+            floor_t = absent_to;
+            if (k + 1u < n) {
+                let lv2 = L.level[k + 1u];
+                let side2 = 8.0 * lv2.lo.w;
+                let p2 = o + d * (absent_from + 1e-4 * lv2.lo.w);
+                let c2 = floor((p2 - lv2.lo.xyz) / side2);
+                let out2 = slab(o, inv, lv2.lo.xyz + c2 * side2, lv2.lo.xyz + (c2 + 1.0) * side2);
+                floor_t = max(floor_t, out2.y);
+            }
+            t = absent_from;
+            continue;
+        }
         if (r.x >= 0.0) {
             hit.t = r.x;
             hit.n = r.yzw;

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,6 +29,8 @@ pub type Loader = Arc<dyn Fn() -> Result<(Solid, Vec<String>), String> + Send + 
 enum Ask {
     View { cam: Camera, h_px: u32 },
     Reload,
+    /// The renderer's device: a store bakes straight into buffers it draws from.
+    Device(wgpu::Device, wgpu::Queue, String),
 }
 
 /// What the baker sends back.
@@ -36,7 +39,114 @@ enum Back {
     Levels(Vec<Arc<Level>>, String),
     /// A new model: its box, for fitting the view.
     Model(isc_field::Aabb),
+    /// A store's buffers to draw from, its frame, and where to say which publish is drawn.
+    Attach { map: wgpu::Buffer, atlas: wgpu::Buffer, origin: V3, applied: Arc<AtomicU64> },
+    /// A store's levels as they stand, and a line for the title.
+    Publish(crate::store::Publish, String),
     Error(String),
+}
+
+/// How often the store baker hands the window its maps while a view sharpens.
+const PUBLISH: Duration = Duration::from_millis(33);
+
+/// The baker for a store on the renderer's device (M2 step 4): plans each view asked, then
+/// bakes a step at a time (a few milliseconds of GPU time), publishing what changed every
+/// `PUBLISH` and when the view is whole, and turning to a newer view between steps.
+fn store_baker(load: Loader, asks: Receiver<Ask>, back: Sender<Back>, wake: EventLoopProxy<()>) {
+    let send = |b: Back| {
+        let _ = back.send(b);
+        let _ = wake.send_event(());
+    };
+    let mut gpu: Option<(wgpu::Device, wgpu::Queue, String)> = None;
+    let mut store: Option<crate::store::Store> = None;
+    let mut view: Option<(Camera, u32)> = None;
+    let mut planned = false;
+    let mut last_publish = Instant::now();
+    let mut t0 = Instant::now();
+    loop {
+        let busy = store.as_ref().is_some_and(|s| planned && !s.done() && !s.full());
+        let mut got: Vec<Ask> = Vec::new();
+        if busy {
+            got.extend(asks.try_iter());
+        } else {
+            match asks.recv() {
+                Ok(a) => got.push(a),
+                Err(_) => return,
+            }
+            got.extend(asks.try_iter());
+        }
+        let mut reload = false;
+        for a in got {
+            match a {
+                Ask::View { cam, h_px } => {
+                    view = Some((cam, h_px));
+                    planned = false;
+                }
+                Ask::Reload => reload = true,
+                Ask::Device(d, q, name) => gpu = Some((d, q, name)),
+            }
+        }
+        if reload {
+            let Some((d, q, name)) = &gpu else { continue };
+            match load().map(|(solid, notes)| {
+                for n in notes {
+                    eprintln!("note: {n}");
+                }
+                solid
+            }) {
+                // An edit: keep what it did not change (`Store::reload`), unless the model's
+                // box moved, which moves every grid: then a store anew.
+                Ok(solid) => {
+                    let same_box = store.as_ref().is_some_and(|s| s.cache.bounds() == solid.bounds());
+                    let made = match store.as_mut() {
+                        Some(st) if same_box => st.reload(solid).map(|d| {
+                            eprintln!("reloaded: {}", d.map_or("everything changed".into(), |n| format!("{n} kept bricks dropped")));
+                            None
+                        }),
+                        _ => crate::store::Store::new(solid, d.clone(), q.clone(), name.clone(), 256 << 20).map(Some),
+                    };
+                    match made {
+                        Ok(Some(st)) => {
+                            send(Back::Model(st.cache.bounds()));
+                            send(Back::Attach { map: st.map.clone(), atlas: st.atlas.clone(), origin: st.origin, applied: st.applied.clone() });
+                            store = Some(st);
+                        }
+                        Ok(None) => {}
+                        Err(e) => send(Back::Error(e)),
+                    }
+                    planned = false;
+                }
+                Err(e) => send(Back::Error(e)),
+            }
+        }
+        let (Some(st), Some((cam, h_px))) = (store.as_mut(), view) else { continue };
+        if !planned {
+            st.plan(cam.target, cam.pixel(h_px));
+            planned = true;
+            t0 = Instant::now();
+        }
+        if st.done() || st.full() {
+            continue;
+        }
+        let n = match st.step(crate::store::STEP_BRICKS) {
+            Ok(n) => n,
+            Err(e) => {
+                send(Back::Error(e));
+                planned = true;
+                continue;
+            }
+        };
+        let finished = st.done() || st.full();
+        if finished || n == 0 || last_publish.elapsed() >= PUBLISH {
+            let line = if finished { format!("{}, sharpened in {:.2} s", st.status(), t0.elapsed().as_secs_f64()) } else { st.status() };
+            send(Back::Publish(st.publish(), line));
+            last_publish = Instant::now();
+        }
+        if n == 0 && !finished {
+            // Slots wait on the window: give it a moment.
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 /// The baker: owns the cache and the levels drawn, and keeps them up with the view.
@@ -70,6 +180,7 @@ fn baker(load: Loader, read: crate::source::Read, asks: Receiver<Ask>, back: Sen
             match a {
                 Ask::View { cam, h_px } => view = Some((cam, h_px)),
                 Ask::Reload => reload = true,
+                Ask::Device(..) => {}
             }
         }
         if reload {
@@ -158,6 +269,8 @@ struct App {
     pressed: Option<(Instant, (f64, f64))>,
     /// The model's box, for view all.
     bounds: Option<isc_field::Aabb>,
+    /// Where the window says which store publish it has drawn from.
+    applied: Option<Arc<AtomicU64>>,
     /// The file, watched for changes.
     file: std::path::PathBuf,
     stamp: Option<SystemTime>,
@@ -277,6 +390,7 @@ impl ApplicationHandler<()> for App {
         })();
         match made {
             Ok(g) => {
+                let _ = self.asks.send(Ask::Device(g.r.device.clone(), g.r.queue.clone(), "the window's GPU".into()));
                 self.gfx = Some(g);
                 let _ = self.asks.send(Ask::Reload);
             }
@@ -298,6 +412,22 @@ impl ApplicationHandler<()> for App {
                     }
                     self.status = "baking".into();
                     self.ask();
+                }
+                Back::Attach { map, atlas, origin, applied } => {
+                    if let Some(g) = &mut self.gfx {
+                        g.r.attach(&map, &atlas, origin);
+                    }
+                    self.applied = Some(applied);
+                }
+                Back::Publish(p, status) => {
+                    if let Some(g) = &mut self.gfx {
+                        g.r.apply(&p);
+                    }
+                    if let Some(a) = &self.applied {
+                        a.store(p.gen, Ordering::Release);
+                    }
+                    self.status = status;
+                    dirty = true;
                 }
                 Back::Levels(levels, status) => {
                     let mut dropped = 0;
@@ -497,7 +627,11 @@ pub fn run(file: std::path::PathBuf, load: Loader, read: crate::source::Read) ->
     let (ask_tx, ask_rx) = channel();
     let (back_tx, back_rx) = channel();
     let wake = el.create_proxy();
-    std::thread::spawn(move || baker(load, read, ask_rx, back_tx, wake));
+    if read == crate::source::Read::Gpu {
+        std::thread::spawn(move || store_baker(load, ask_rx, back_tx, wake));
+    } else {
+        std::thread::spawn(move || baker(load, read, ask_rx, back_tx, wake));
+    }
     let name = file.file_name().map_or_else(|| "model".into(), |n| n.to_string_lossy().into_owned());
     let stamp = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
     let mut app = App {
@@ -511,6 +645,7 @@ pub fn run(file: std::path::PathBuf, load: Loader, read: crate::source::Read) ->
         mods: ModifiersState::empty(),
         pressed: None,
         bounds: None,
+        applied: None,
         file,
         stamp,
         next_look: Instant::now(),

@@ -15,6 +15,8 @@ commands:
          [--shot <out.png>] one frame offscreen instead  [--size <w>x<h>] [--az <deg>] [--el <deg>] [--zoom <k>]
          [--check]          with --shot: every ray against the exact field
          [--bench <n>]      with --shot: the GPU's time a frame over n frames (ISC_CASTER_FLAGS switches stages off)
+         [--drive <n>]      headless: n zooms toward the model (each by --factor, 0.5), baked a step at a
+                            time with frames between, as the window does; times to full detail and between frames
          [--cpu]            read the cache's bricks from their tapes on the CPU, not the GPU
          [--kernel]         read them point by point through the generated GPU kernel instead
                             (the path before M2, to compare against)
@@ -248,7 +250,7 @@ fn view(a: &Args) -> Result<(), String> {
     } else {
         isc_view::source::Read::Gpu
     };
-    let Some(shot) = a.flag::<String>("shot")? else {
+    let Some(shot) = a.flag::<String>("shot")?.or_else(|| a.flags.iter().any(|f| f.0 == "drive").then(String::new)) else {
         let opts = Options { fn_polygon_max: a.flag("fn-polygon-max")?.unwrap_or(Options::default().fn_polygon_max) };
         let input = a.input.clone();
         let loader: isc_view::window::Loader = std::sync::Arc::new(move || {
@@ -275,6 +277,12 @@ fn view(a: &Args) -> Result<(), String> {
     cam.dist /= a.flag::<f64>("zoom")?.unwrap_or(1.0);
     let check = a.flags.iter().any(|f| f.0 == "check");
     let solid = m.solid.clone();
+    if let Some(n) = a.flag::<u32>("drive")? {
+        for line in isc_view::drive(m.solid, (w, h), n, a.flag::<f64>("factor")?.unwrap_or(0.5))? {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     let isc_view::Shot { cache, renderer: r, cam, rgb, line } = isc_view::shot(m.solid, Some(cam), (w, h), read)?;
     println!("{line}");
     let img = isc_render::Image { width: w, height: h, rgb, steps: 0 };
