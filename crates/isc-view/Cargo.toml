@@ -1,0 +1,16 @@
+[package]
+name = "isc-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The viewer: the model's field cached in sparse bricks around the view and ray-cast every frame, never meshed (ported from ImplicitCAM's icam-sim part cache)"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+isc-field.workspace = true
+isc-gpu.workspace = true
+isc-render.workspace = true
+pollster = "1.0.1"
+rayon.workspace = true
+wgpu = "30.0.1"
+winit = "0.30.13"

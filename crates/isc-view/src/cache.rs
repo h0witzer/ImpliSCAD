@@ -1,0 +1,445 @@
+//! The model's field cached for drawing: sparse bricks in levels around the view.
+//!
+//! Ported from ImplicitCAM's icam-sim part cache (`crates/icam-sim/src/partcache.rs` and
+//! `crates/icam-sweep/src/cache.rs` at 5aa4c06): the layout, the box decisions, the value
+//! packing, the air skips and the placement are theirs; the brick reading is ImpliSCAD's
+//! (`FieldSource`).
+//!
+//! - **Bricks** of 8 x 8 x 8 cells of side h, each holding its 9 x 9 x 9 node values (a face
+//!   two bricks share is stored in both, so the drawn surface is continuous across them),
+//!   as 16-bit signed fractions of the clamp, two to a word. The clamp is a cell's
+//!   diagonal: every corner of a cell the surface crosses is within it, so clamping never
+//!   bends the drawn surface.
+//! - **No node is stored as zero.** The caster takes a value at or below zero as material.
+//!   A node whose value rounds to zero is stored one step to its own side, and a node whose
+//!   value *is* zero one step to the side the zero rule puts it on: a crack between parts
+//!   placed face to face is drawn as material, a skin a flush cut leaves as air.
+//! - **Finding the bricks**: space is split coarse to fine. A box of bricks, grown by the
+//!   clamp, whose center reads beyond its half diagonal holds no surface and is marked whole,
+//!   air or material (the field is 1-Lipschitz); every other box splits, down to bricks,
+//!   whose nodes are read.
+//! - **Levels** around the view, each twice the cell of the one before (clipmaps): each at
+//!   most `LEVEL_BRICKS` bricks a side, on the grid of bricks that starts a cell below the
+//!   model's box, so a level placed anew meets bricks it has read before (`kept`).
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use isc_field::geom::{Aabb, V3};
+use rayon::prelude::*;
+
+use crate::source::FieldSource;
+
+/// Cells to a brick's side, and nodes.
+pub const B: i64 = 8;
+pub const NB: i64 = B + 1;
+const NODES: usize = (NB * NB * NB) as usize;
+/// 32-bit words to a brick's values: 9 x 9 x 9 of them, two to a word.
+pub const WORDS: usize = 365;
+/// Brick map entries with no values.
+pub const AIR: u32 = u32::MAX;
+pub const SOLID: u32 = u32::MAX - 1;
+/// Air with `SKIP | k`: the nearest brick that is not air is k bricks off (Chebyshev,
+/// 2 <= k <= 255), so the k - 1 bricks all round are air and a ray can cross them at once.
+pub const SKIP: u32 = 0xffff_0000;
+/// Bricks a level holds along each side, at most.
+pub const LEVEL_BRICKS: i64 = 64;
+/// Levels drawn at once, at most (the caster's array).
+pub const MAX_LEVELS: usize = 16;
+/// Bricks kept across placements, at most, before the store starts again.
+const KEPT: usize = 1 << 17;
+
+/// One level: cells of side `h` = 2^e, `nb` bricks from the node `lo`; the brick map
+/// (x fastest: AIR, SOLID, SKIP | k, or a slot) and the slots' words.
+#[derive(Clone, Debug)]
+pub struct Level {
+    pub e: i32,
+    pub h: f64,
+    pub lo: V3,
+    pub nb: [i64; 3],
+    pub map: Vec<u32>,
+    pub atlas: Vec<u32>,
+}
+
+impl Level {
+    pub fn bricks_with_values(&self) -> usize {
+        self.atlas.len() / WORDS
+    }
+
+    /// The level's value at a node (brick b, node n), mm, for checks; None in a brick with
+    /// no values.
+    pub fn node(&self, b: [i64; 3], n: usize) -> Option<f64> {
+        let e = self.map[(b[0] + self.nb[0] * (b[1] + self.nb[1] * b[2])) as usize];
+        if e >= SKIP {
+            return None;
+        }
+        let w = self.atlas[e as usize * WORDS + n / 2];
+        let q = (if n.is_multiple_of(2) { w & 0xffff } else { w >> 16 }) as u16 as i16;
+        Some(q as f64 / 32767.0 * clamp_of(self.h))
+    }
+}
+
+#[derive(Clone)]
+enum Brick {
+    Air,
+    Solid,
+    Words(Box<[u32]>),
+}
+
+pub fn clamp_of(h: f64) -> f64 {
+    h * 3f64.sqrt()
+}
+
+/// Where a level of cells of side `h` lies: on the grid of bricks that starts a cell below
+/// the box's low corner, at most `n` bricks a side, centered on `at` as nearly as the box
+/// allows. Returns the first node, the bricks along each axis, and whether the level spans
+/// the whole box. (icam_sweep::cache::place.)
+pub fn place(bounds: Aabb, h: f64, at: V3, n: i64) -> (V3, [i64; 3], bool) {
+    let side = B as f64 * h;
+    let o = bounds.min - V3::new(h, h, h);
+    let full = |a: f64, z: f64| (((z - a + 2.0 * h) / h).ceil() as i64 + B - 1) / B;
+    let full = [full(bounds.min.x, bounds.max.x), full(bounds.min.y, bounds.max.y), full(bounds.min.z, bounds.max.z)];
+    let (from, to) = ([o.x, o.y, o.z], [at.x, at.y, at.z]);
+    let mut first = [0i64; 3];
+    let mut nb = full;
+    for k in 0..3 {
+        if full[k] > n {
+            nb[k] = n;
+            first[k] = (((to[k] - from[k]) / side).round() as i64 - n / 2).clamp(0, full[k] - n);
+        }
+    }
+    let lo = o + V3::new(side * first[0] as f64, side * first[1] as f64, side * first[2] as f64);
+    (lo, nb, full.iter().all(|&f| f <= n))
+}
+
+/// The levels to draw a view whose pixels are `pixel` mm wide at `at`: from cells about a
+/// pixel wide there, coarser by twos until a level holds the whole box. Cells are never
+/// finer than 2^`floor` mm, nor coarser at the first level than a quarter of the box's
+/// thinnest side unless no level that fine holds the whole box.
+/// (icam-sim's `levels_for`.)
+pub fn levels_for(b: Aabb, at: V3, pixel: f64, floor: i32) -> Vec<(i32, V3, [i64; 3])> {
+    let thin = (b.max.x - b.min.x).min(b.max.y - b.min.y).min(b.max.z - b.min.z).max(1e-9);
+    let mut coarsest = (0.25 * thin).log2().floor() as i32;
+    while !place(b, 2f64.powi(coarsest), at, LEVEL_BRICKS).2 {
+        coarsest += 1;
+    }
+    let first = (pixel.max(1e-12).log2().round() as i32).min(coarsest).max(floor);
+    let mut out = Vec::new();
+    for e in first..first + MAX_LEVELS as i32 {
+        let (lo, nb, whole) = place(b, 2f64.powi(e), at, LEVEL_BRICKS);
+        out.push((e, lo, nb));
+        if whole {
+            break;
+        }
+    }
+    out
+}
+
+/// Marks every air brick with how far off the nearest brick that is not air lies (`SKIP`):
+/// the chessboard distance transform, two passes over the 26 neighbors (exact for that
+/// distance). Bricks past the map's edge do not count: the caster leaves the level there.
+/// (icam_sweep::cache::skips.)
+fn skips(map: &mut [u32], nb: [i64; 3]) {
+    let at = |x: i64, y: i64, z: i64| (x + nb[0] * (y + nb[1] * z)) as usize;
+    let mut d: Vec<u8> = map.iter().map(|&x| if x == AIR { 255 } else { 0 }).collect();
+    let before: Vec<[i64; 3]> = (-1..=1).flat_map(|z| (-1..=1).flat_map(move |y| (-1..=1).map(move |x| [x, y, z]))).filter(|o| (o[2], o[1], o[0]) < (0, 0, 0)).collect();
+    let mut pass = |order: &mut dyn Iterator<Item = (i64, i64, i64)>, sign: i64| {
+        for (x, y, z) in order {
+            let i = at(x, y, z);
+            if d[i] == 0 {
+                continue;
+            }
+            let mut m = d[i];
+            for o in &before {
+                let (u, v, w) = (x + sign * o[0], y + sign * o[1], z + sign * o[2]);
+                if u >= 0 && v >= 0 && w >= 0 && u < nb[0] && v < nb[1] && w < nb[2] {
+                    m = m.min(d[at(u, v, w)].saturating_add(1));
+                }
+            }
+            d[i] = m;
+        }
+    };
+    let (a, b, c) = (nb[0], nb[1], nb[2]);
+    pass(&mut (0..c).flat_map(|z| (0..b).flat_map(move |y| (0..a).map(move |x| (x, y, z)))), 1);
+    pass(&mut (0..c).rev().flat_map(|z| (0..b).rev().flat_map(move |y| (0..a).rev().map(move |x| (x, y, z)))), -1);
+    for (m, &k) in map.iter_mut().zip(&d) {
+        if *m == AIR && k >= 2 {
+            *m = SKIP | k as u32;
+        }
+    }
+}
+
+/// A node's stored value: F over the clamp in 16 bits, never zero (see the module notes).
+fn quantize(v: f64, clamp: f64, inside: impl FnOnce() -> bool) -> i16 {
+    if v == 0.0 {
+        return if inside() { -1 } else { 1 };
+    }
+    let q = ((v / clamp).clamp(-1.0, 1.0) * 32767.0).round() as i64;
+    let q = if q == 0 { if v < 0.0 { -1 } else { 1 } } else { q };
+    q as i16
+}
+
+/// The cache of one source: its levels are baked on request, its bricks kept.
+pub struct Cache<S: FieldSource> {
+    pub src: S,
+    bounds: Aabb,
+    kept: Mutex<HashMap<(i32, [i64; 3]), Brick>>,
+}
+
+/// What a bake did, for reports.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Baked {
+    pub boxes: usize,
+    pub bricks_read: usize,
+    pub bricks_kept: usize,
+    pub nodes: usize,
+    pub seconds: f64,
+}
+
+impl<S: FieldSource> Cache<S> {
+    pub fn new(src: S) -> Cache<S> {
+        let bounds = src.bounds();
+        Cache { src, bounds, kept: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn bounds(&self) -> Aabb {
+        self.bounds
+    }
+
+    /// The level of cells of side 2^e with `nb` bricks from the node `lo` (a placement
+    /// `place` made).
+    pub fn level(&self, e: i32, lo: V3, nb: [i64; 3]) -> (Level, Baked) {
+        let t0 = std::time::Instant::now();
+        let h = 2f64.powi(e);
+        let side = B as f64 * h;
+        let clamp = clamp_of(h);
+        let mut report = Baked::default();
+        if self.bounds.is_empty() {
+            let n = (nb[0] * nb[1] * nb[2]) as usize;
+            return (Level { e, h, lo, nb, map: vec![AIR; n], atlas: Vec::new() }, report);
+        }
+        // The level's first brick on the grid every placement of it shares.
+        let o = self.bounds.min - V3::new(h, h, h);
+        let g0 = [((lo.x - o.x) / side).round() as i64, ((lo.y - o.y) / side).round() as i64, ((lo.z - o.z) / side).round() as i64];
+        let first = |b: [i64; 3]| lo + V3::new(side * b[0] as f64, side * b[1] as f64, side * b[2] as f64);
+        let at = |b: [i64; 3]| (b[0] + nb[0] * (b[1] + nb[1] * b[2])) as usize;
+        let mut map = vec![AIR; (nb[0] * nb[1] * nb[2]) as usize];
+
+        // Coarse to fine: boxes of `size` bricks on the shared grid, decided whole or split.
+        let mut size = 1i64;
+        while size < *nb.iter().max().unwrap_or(&1) {
+            size *= 2;
+        }
+        let start = |k: usize| g0[k].div_euclid(size) * size - g0[k];
+        let mut boxes: Vec<[i64; 3]> = Vec::new();
+        for z in (start(2)..nb[2]).step_by(size as usize) {
+            for y in (start(1)..nb[1]).step_by(size as usize) {
+                for x in (start(0)..nb[0]).step_by(size as usize) {
+                    boxes.push([x, y, z]);
+                }
+            }
+        }
+        let mut read: Vec<[i64; 3]> = Vec::new();
+        while !boxes.is_empty() {
+            report.boxes += boxes.len();
+            let decided: Vec<(f64, f64)> = boxes
+                .par_iter()
+                .map(|&a| {
+                    // The box of bricks [a, a + size), grown by the clamp.
+                    let p = first(a) - V3::new(clamp, clamp, clamp);
+                    let q = first([a[0] + size, a[1] + size, a[2] + size]) + V3::new(clamp, clamp, clamp);
+                    let r = 0.5 * (q - p).len();
+                    let v = self.src.sd((p + q) * 0.5);
+                    (v - r, v + r)
+                })
+                .collect();
+            let mut next = Vec::new();
+            for (&a, &(lo_f, hi_f)) in boxes.iter().zip(&decided) {
+                if lo_f > clamp || hi_f < -clamp {
+                    let v = if lo_f > clamp { AIR } else { SOLID };
+                    for z in a[2].max(0)..(a[2] + size).min(nb[2]) {
+                        for y in a[1].max(0)..(a[1] + size).min(nb[1]) {
+                            for x in a[0].max(0)..(a[0] + size).min(nb[0]) {
+                                map[at([x, y, z])] = v;
+                            }
+                        }
+                    }
+                } else if size == 1 {
+                    read.push(a);
+                } else {
+                    let half = size / 2;
+                    for q in 0..8 {
+                        let k = [a[0] + half * (q & 1), a[1] + half * ((q >> 1) & 1), a[2] + half * ((q >> 2) & 1)];
+                        if (0..3).all(|i| k[i] < nb[i] && k[i] + half > 0) {
+                            next.push(k);
+                        }
+                    }
+                }
+            }
+            boxes = next;
+            size /= 2;
+        }
+
+        // The bricks: kept ones as they were, the rest read in one batch.
+        let name = |b: [i64; 3]| (e, [b[0] + g0[0], b[1] + g0[1], b[2] + g0[2]]);
+        // Kept bricks are copied out now: the store may start again before this level is
+        // assembled.
+        let mut have: HashMap<[i64; 3], Brick> = HashMap::new();
+        let mut todo: Vec<[i64; 3]> = Vec::new();
+        {
+            let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+            for &b in &read {
+                match kept.get(&name(b)) {
+                    Some(k) => {
+                        have.insert(b, k.clone());
+                    }
+                    None => todo.push(b),
+                }
+            }
+        }
+        report.bricks_kept = have.len();
+        report.bricks_read = todo.len();
+        let pts: Vec<V3> = todo
+            .iter()
+            .flat_map(|&b| {
+                let p0 = first(b);
+                (0..NODES).map(move |n| {
+                    let (x, y, z) = ((n as i64) % NB, (n as i64 / NB) % NB, n as i64 / (NB * NB));
+                    p0 + V3::new(h * x as f64, h * y as f64, h * z as f64)
+                })
+            })
+            .collect();
+        report.nodes = pts.len();
+        let vals = if pts.is_empty() { Vec::new() } else { self.src.read(&pts) };
+        let fresh: Vec<Brick> = todo
+            .par_iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let vs = &vals[i * NODES..(i + 1) * NODES];
+                let ps = &pts[i * NODES..(i + 1) * NODES];
+                let q: Vec<i16> = vs.iter().zip(ps).map(|(&v, &p)| quantize(v, clamp, || self.src.inside(p))).collect();
+                if q.iter().all(|&x| x == 32767) {
+                    Brick::Air
+                } else if q.iter().all(|&x| x == -32767) {
+                    Brick::Solid
+                } else {
+                    let mut w = vec![0u32; WORDS].into_boxed_slice();
+                    for (n, &x) in q.iter().enumerate() {
+                        w[n / 2] |= (x as u16 as u32) << (16 * (n % 2));
+                    }
+                    Brick::Words(w)
+                }
+            })
+            .collect();
+        {
+            let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+            if kept.len() + fresh.len() > KEPT {
+                kept.clear();
+            }
+            for (&b, brick) in todo.iter().zip(&fresh) {
+                kept.insert(name(b), brick.clone());
+            }
+        }
+        // Assemble: slots in brick order.
+        let mut atlas = Vec::new();
+        let mut fresh_at: HashMap<[i64; 3], usize> = HashMap::new();
+        for (i, &b) in todo.iter().enumerate() {
+            fresh_at.insert(b, i);
+        }
+        let mut all: Vec<[i64; 3]> = read.clone();
+        all.sort_by_key(|b| at(*b));
+        for b in all {
+            let brick = match fresh_at.get(&b) {
+                Some(&i) => &fresh[i],
+                None => &have[&b],
+            };
+            map[at(b)] = match brick {
+                Brick::Air => AIR,
+                Brick::Solid => SOLID,
+                Brick::Words(w) => {
+                    let slot = (atlas.len() / WORDS) as u32;
+                    atlas.extend_from_slice(w);
+                    slot
+                }
+            };
+        }
+        skips(&mut map, nb);
+        report.seconds = t0.elapsed().as_secs_f64();
+        (Level { e, h, lo, nb, map, atlas }, report)
+    }
+
+    /// The levels for a view (`levels_for`), coarsest baked first, finest first in the
+    /// result.
+    pub fn levels(&self, at: V3, pixel: f64, floor: i32) -> Vec<(Level, Baked)> {
+        let mut out: Vec<(Level, Baked)> = levels_for(self.bounds, at, pixel, floor).into_iter().rev().map(|(e, lo, nb)| self.level(e, lo, nb)).collect();
+        out.reverse();
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::Model;
+
+    fn cache(src: &str) -> Cache<Model> {
+        let s = isc_field::read(src, &Default::default()).unwrap().solid;
+        Cache::new(Model::new(s, false))
+    }
+
+    /// Every stored node has the field's sign (the zero rule's at exact zeros), and every
+    /// brick decided whole is wholly on its side.
+    #[test]
+    fn levels_keep_the_sign() {
+        let c = cache("union() { cube(size = 10); multmatrix([[1, 0, 0, 10], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) cube(size = 10); }");
+        for e in [-2, -1, 0] {
+            let (lo, nb, _) = place(c.bounds(), 2f64.powi(e), c.bounds().center(), LEVEL_BRICKS);
+            let (lv, rep) = c.level(e, lo, nb);
+            assert!(rep.bricks_read > 0);
+            let h = lv.h;
+            let mut checked = 0;
+            for z in 0..nb[2] {
+                for y in 0..nb[1] {
+                    for x in 0..nb[0] {
+                        let b = [x, y, z];
+                        let p0 = lo + V3::new(8.0 * h * x as f64, 8.0 * h * y as f64, 8.0 * h * z as f64);
+                        let entry = lv.map[(x + nb[0] * (y + nb[1] * z)) as usize];
+                        for n in (0..NODES).step_by(37) {
+                            let (i, j, k) = ((n as i64) % NB, (n as i64 / NB) % NB, n as i64 / (NB * NB));
+                            let p = p0 + V3::new(h * i as f64, h * j as f64, h * k as f64);
+                            let inside = c.src.inside(p);
+                            match lv.node(b, n) {
+                                Some(v) => {
+                                    assert!(v != 0.0, "a stored zero at {p:?}");
+                                    assert_eq!(v < 0.0, inside, "the sign at {p:?} (e {e}): {v}");
+                                    checked += 1;
+                                }
+                                None => {
+                                    if entry == SOLID {
+                                        assert!(inside, "solid brick has air at {p:?}");
+                                    } else {
+                                        assert!(!inside, "air brick has material at {p:?}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(checked > 0);
+            // The crack at x = 10 is stored as material: nodes on it read below zero.
+            let (lv2, _) = c.level(e, lo, nb);
+            assert_eq!(lv.atlas, lv2.atlas, "a second bake from kept bricks differs");
+        }
+    }
+
+    #[test]
+    fn placement_and_levels() {
+        let b = Aabb::new(V3::ZERO, V3::new(200.0, 125.0, 5.0));
+        let ls = levels_for(b, V3::new(100.0, 60.0, 2.5), 0.05, -20);
+        assert!(ls.len() > 1);
+        assert_eq!(ls[0].0, (0.05f64).log2().round() as i32);
+        let last = ls.last().unwrap();
+        assert!(place(b, 2f64.powi(last.0), V3::new(100.0, 60.0, 2.5), LEVEL_BRICKS).2);
+    }
+}

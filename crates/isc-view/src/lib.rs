@@ -1,0 +1,145 @@
+//! ImpliSCAD's viewer: the model's field cached in sparse bricks around the view and
+//! ray-cast every frame, never meshed. Ported from ImplicitCAM's icam-sim part cache and
+//! caster (5aa4c06); see cache.rs and caster.wgsl for what came from where.
+//!
+//! - `source`: where values come from (`FieldSource`; ImpliSCAD's `Model`).
+//! - `cache`: bricks, box decisions, levels around the view.
+//! - `gpu`: the caster's pipeline, frames and shots, and hit readback.
+//! - `window`: the interactive window.
+//! - `check`: the caster against the exact field.
+
+pub mod cache;
+pub mod gpu;
+pub mod source;
+pub mod window;
+
+use isc_field::geom::V3;
+use isc_field::Solid;
+
+use crate::cache::Cache;
+use crate::gpu::{Camera, Renderer};
+use crate::source::{FieldSource, Model};
+
+/// One frame drawn offscreen, with what drew it (for checking).
+pub struct Shot {
+    pub cache: Cache<Model>,
+    pub renderer: Renderer,
+    pub cam: Camera,
+    /// RGB rows from the top.
+    pub rgb: Vec<u8>,
+    /// A report line.
+    pub line: String,
+}
+
+/// One frame offscreen: the levels for the view baked, then drawn.
+pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), gpu_reads: bool) -> Result<Shot, String> {
+    let (device, queue, adapter) = gpu::headless()?;
+    let cache = Cache::new(Model::new(solid, gpu_reads));
+    let b = cache.bounds();
+    if b.is_empty() {
+        return Err("the model is empty".into());
+    }
+    let cam = cam.unwrap_or_else(|| Camera::fit(b));
+    let floor = (b.size().len() * 1e-6).log2().floor() as i32;
+    let t = std::time::Instant::now();
+    let levels = cache.levels(cam.target, cam.pixel(h), floor);
+    let bake = t.elapsed().as_secs_f64();
+    let bricks: usize = levels.iter().map(|l| l.0.bricks_with_values()).sum();
+    let nodes: usize = levels.iter().map(|l| l.1.nodes).sum();
+    let mut r = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+    let refs: Vec<&cache::Level> = levels.iter().map(|l| &l.0).collect();
+    let origin = levels.last().map_or(V3::ZERO, |l| l.0.lo);
+    r.upload(&refs, origin);
+    r.set_view(&cam, w, h);
+    let t = std::time::Instant::now();
+    let rgb = r.shot(w, h)?;
+    let draw = t.elapsed().as_secs_f64();
+    let cells: Vec<String> = levels.iter().map(|l| format!("{}", l.0.h)).collect();
+    let reads = cache.src.adapter.clone().unwrap_or_else(|| "the CPU".into());
+    let line = format!(
+        "{adapter}: {} levels (cells {} mm), {bricks} bricks with values, {nodes} nodes read on {reads} in {bake:.2} s; frame {w} x {h} in {:.0} ms",
+        levels.len(),
+        cells.join(", "),
+        1e3 * draw
+    );
+    Ok(Shot { cache, renderer: r, cam, rgb, line })
+}
+
+/// The caster against the exact field, ray by ray: each pixel's cached hit against the
+/// first point the exact field's ray meets (isc_render::trace). Reports how far apart they
+/// lie along the ray, rays that pass through material the field has (`through`), and rays
+/// that stop where the field has none (`phantom`).
+pub struct Check {
+    pub rays: usize,
+    pub hits: usize,
+    pub through: usize,
+    pub phantom: usize,
+    /// Along-ray distance between cached and exact hits: the largest and the 99th
+    /// percentile, mm, and the finest level's cell for scale.
+    pub worst: f64,
+    pub p99: f64,
+    pub cell: f64,
+    /// Of the rays that passed material (or met it well past the exact hit), the deepest
+    /// any went into it, mm: a convex edge the cache rounds is grazed a fraction of a cell
+    /// deep; a hole in the drawing would be deeper.
+    pub deepest: f64,
+    /// The farthest into air any cached hit lies, mm (the field at the cached hit): a
+    /// concave edge the cache rounds bulges into air a fraction of a cell.
+    pub airborne: f64,
+}
+
+pub fn check<S: FieldSource>(cache: &Cache<S>, r: &Renderer, cam: &Camera, (w, h): (u32, u32), solid: &Solid, finest: f64) -> Result<Check, String> {
+    use rayon::prelude::*;
+    let hits = r.hits(w, h)?;
+    let eye = cam.eye();
+    let aspect = w as f64 / h as f64;
+    let b = cache.bounds();
+    let reach = (eye - b.center()).len() + b.size().len();
+    let pixel_angle = 2.0 * (cam.fov.to_radians() / 2.0).tan() / h as f64;
+    // How deep the ray goes into material from t0 on: the field sampled every eighth of the
+    // finest cell until it has been outside for a whole cell.
+    let depth = |dir: V3, t0: f64, t1: f64| {
+        let step = finest / 8.0;
+        let (mut t, mut deep, mut out) = (t0, 0.0f64, 0.0);
+        while t < t1 && out < finest {
+            let v = solid.sd(eye + dir * t);
+            deep = deep.max(-v);
+            out = if v > 0.0 { out + step } else { 0.0 };
+            t += step;
+        }
+        deep
+    };
+    let results: Vec<(bool, Option<f64>, bool, bool, f64, f64)> = (0..(w * h) as usize)
+        .into_par_iter()
+        .map(|i| {
+            let (px, py) = ((i as u32 % w) as f64 + 0.5, (i as u32 / w) as f64 + 0.5);
+            let (x, y) = (2.0 * px / w as f64 - 1.0, 1.0 - 2.0 * py / h as f64);
+            let dir = cam.ray(x, y, aspect);
+            let exact = isc_render::trace(solid, eye, dir, 0.0, reach, pixel_angle * 0.01).0.map(|p| (p - eye).len());
+            let c = hits[i];
+            let cached = (c[3] >= 0.0).then(|| (V3::new(c[0] as f64, c[1] as f64, c[2] as f64) + r.origin - eye).len());
+            let air = cached.map_or(0.0, |a| solid.sd(eye + dir * a).max(0.0));
+            match (cached, exact) {
+                (Some(a), Some(e)) => (true, Some(a - e), false, false, if a - e > finest { depth(dir, e, a) } else { 0.0 }, air),
+                // The cache saw nothing where the field has material: passed through it.
+                (None, Some(e)) => (false, None, true, false, depth(dir, e, reach), 0.0),
+                (Some(_), None) => (true, None, false, true, 0.0, air),
+                (None, None) => (false, None, false, false, 0.0, 0.0),
+            }
+        })
+        .collect();
+    let mut gaps: Vec<f64> = results.iter().filter_map(|r| r.1.map(f64::abs)).collect();
+    gaps.sort_by(f64::total_cmp);
+    let p99 = gaps.get(gaps.len().saturating_sub(1) * 99 / 100).copied().unwrap_or(0.0);
+    Ok(Check {
+        rays: results.len(),
+        hits: results.iter().filter(|r| r.0).count(),
+        through: results.iter().filter(|r| r.2).count(),
+        phantom: results.iter().filter(|r| r.3).count(),
+        worst: gaps.last().copied().unwrap_or(0.0),
+        p99,
+        cell: finest,
+        deepest: results.iter().map(|r| r.4).fold(0.0, f64::max),
+        airborne: results.iter().map(|r| r.5).fold(0.0, f64::max),
+    })
+}

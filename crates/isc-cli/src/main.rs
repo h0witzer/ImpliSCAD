@@ -11,6 +11,10 @@ impliscad: OpenSCAD models as exact fields
 usage: impliscad <command> <model.csg|model.scad> [options]
 
 commands:
+  view                     a window on the model, drawn from its cached field; reloads on save
+         [--shot <out.png>] one frame offscreen instead  [--size <w>x<h>] [--az <deg>] [--el <deg>] [--zoom <k>]
+         [--check]          with --shot: every ray against the exact field
+         [--cpu]            read the cache's bricks on the CPU, not the GPU kernel
   info                     the tree: nodes, exactness, bounds, notes
   mesh   -o <out.stl>      a closed mesh read off the field  [--cell <mm>]
   render -o <out.png>      a picture ray-cast from the field  [--size <w>x<h>] [--az <deg>] [--el <deg>]
@@ -24,6 +28,9 @@ options:
 
 A .scad file is run through OpenSCAD (`openscad`, or the OPENSCAD environment variable)
 to its .csg tree first; ImpliSCAD v0 reads OpenSCAD's evaluated tree, not the language.";
+
+/// Flags that take no value.
+const SWITCHES: &[&str] = &["check", "cpu"];
 
 struct Args {
     cmd: String,
@@ -46,6 +53,8 @@ fn parse_args() -> Result<Args, String> {
     while let Some(a) = it.next() {
         if a == "-o" {
             out = Some(PathBuf::from(it.next().ok_or("-o needs a path")?));
+        } else if let Some(name) = a.strip_prefix("--").filter(|n| SWITCHES.contains(n)) {
+            flags.push((name.to_string(), "true".to_string()));
         } else if let Some(name) = a.strip_prefix("--") {
             let v = it.next().ok_or(format!("--{name} needs a value"))?;
             flags.push((name.to_string(), v));
@@ -97,6 +106,9 @@ fn load(a: &Args) -> Result<Model, String> {
 
 fn run() -> Result<(), String> {
     let a = parse_args()?;
+    if a.cmd == "view" {
+        return view(&a);
+    }
     let m = load(&a)?;
     for n in &m.notes {
         eprintln!("note: {n}");
@@ -176,6 +188,53 @@ fn run() -> Result<(), String> {
             println!("{}", s.sd(V3::new(x[0], x[1], x[2])));
         }
         other => return Err(format!("unknown command {other:?}\n\n{USAGE}")),
+    }
+    Ok(())
+}
+
+fn view(a: &Args) -> Result<(), String> {
+    let cpu = a.flags.iter().any(|f| f.0 == "cpu");
+    let Some(shot) = a.flag::<String>("shot")? else {
+        let opts = Options { fn_polygon_max: a.flag("fn-polygon-max")?.unwrap_or(Options::default().fn_polygon_max) };
+        let input = a.input.clone();
+        let loader: isc_view::window::Loader = std::sync::Arc::new(move || {
+            let text = csg_text(&input)?;
+            let m = isc_field::read(&text, &opts).map_err(|e| format!("{}: {e}", input.display()))?;
+            Ok((m.solid, m.notes))
+        });
+        return isc_view::window::run(a.input.clone(), loader, !cpu);
+    };
+    let m = load(a)?;
+    for n in &m.notes {
+        eprintln!("note: {n}");
+    }
+    let (w, h) = match a.flag::<String>("size")? {
+        Some(s) => {
+            let (w, h) = s.split_once('x').ok_or("--size is <w>x<h>")?;
+            (w.parse().map_err(|_| "--size width")?, h.parse().map_err(|_| "--size height")?)
+        }
+        None => (1200, 800),
+    };
+    let mut cam = isc_view::gpu::Camera::fit(m.solid.bounds());
+    cam.az = a.flag("az")?.unwrap_or(cam.az);
+    cam.el = a.flag("el")?.unwrap_or(cam.el);
+    cam.dist /= a.flag::<f64>("zoom")?.unwrap_or(1.0);
+    let check = a.flags.iter().any(|f| f.0 == "check");
+    let solid = m.solid.clone();
+    let isc_view::Shot { cache, renderer: r, cam, rgb, line } = isc_view::shot(m.solid, Some(cam), (w, h), !cpu)?;
+    println!("{line}");
+    let img = isc_render::Image { width: w, height: h, rgb, steps: 0 };
+    std::fs::write(&shot, img.png()).map_err(|e| format!("{shot}: {e}"))?;
+    if check {
+        let b = cache.bounds();
+        let floor = (b.size().len() * 1e-6).log2().floor() as i32;
+        let finest = isc_view::cache::levels_for(b, cam.target, cam.pixel(h), floor).first().map_or(0.0, |l| 2f64.powi(l.0));
+        let t = std::time::Instant::now();
+        let c = isc_view::check(&cache, &r, &cam, (w, h), &solid, finest)?;
+        println!(
+            "check: {} rays, {} hit; along the ray, cached against exact: worst {:.4} mm, p99 {:.4} mm (finest cell {} mm); {} rays passed material, {} stopped on nothing; the deepest any ray passed into material {:.4} mm ({:.2} cells), the farthest a cached hit lies in air {:.4} mm ({:.2} cells) ({:.1} s)",
+            c.rays, c.hits, c.worst, c.p99, c.cell, c.through, c.phantom, c.deepest, c.deepest / c.cell.max(1e-300), c.airborne, c.airborne / c.cell.max(1e-300), t.elapsed().as_secs_f64()
+        );
     }
     Ok(())
 }

@@ -26,6 +26,8 @@ the tree it leaves behind. From that tree it can:
 
 | Command | What it does |
 |---|---|
+| `impliscad view model.csg` | A window on the model drawn from its cached field, never meshed; reloads when the file is saved |
+| `impliscad view model.csg --shot out.png --check` | One frame offscreen, and every ray checked against the exact field |
 | `impliscad info model.csg` | The tree: nodes, whether the field is exact or a bound, bounds |
 | `impliscad mesh model.csg -o model.stl --cell 0.2` | A closed mesh read off the field, at any cell size, with sharp edges kept |
 | `impliscad render model.csg -o model.png` | A picture ray-cast from the field. No mesh is made. |
@@ -65,6 +67,30 @@ holes (`tests/fixtures/holes-1000.csg`):
 | GPU kernel vs the CPU reference, 1M points | max error 1.1e-5 mm, 0 sign errors |
 | Mesh at 0.2 mm cells | 4.9M triangles, 0 open edges, volume within 0.06 % of exact, 41 s |
 | Picture, 1000 x 750 | 0.1 s |
+
+### The viewer
+
+`impliscad view` draws the model the way ImplicitCAM's simulator draws stock: its field
+cached in sparse 8 x 8 x 8 bricks, in levels around the view (each twice the cell of the one
+before, cells about a pixel wide where you look), ray-cast every frame with exact hits
+inside each cell. Nothing is meshed. The cache and caster are ported from ImplicitCAM's
+`icam-sim` (`crates/isc-view`). Left drag orbits, right drag pans, the wheel zooms, F fits,
+R reloads.
+
+`--check` traces every pixel's ray through the exact field as well and compares. Measured
+(900 x 600 unless noted):
+
+| Model | Levels and cells | Bake | Frame | Deepest a ray passes into material | Farthest a hit lies in air |
+|---|---|---|---|---|---|
+| bracket | 1 level, 0.125 mm | 1.4 s (21.8M nodes on the GPU) | 69 ms | 0.25 cells | 0.29 cells |
+| bracket, zoomed 8x | 4 levels, 0.016 to 0.125 mm | 4.5 s | 178 ms | about half a cell | 0.06 cells |
+| flush-cut hole | 1 level, 0.031 mm | 1.3 s | 73 ms | none | 0.01 cells |
+| 1,000-hole plate, 1200 x 800 | 2 levels, 0.25 and 0.5 mm | 1.3 s GPU, 0.84 s CPU | 84 ms | 0.51 cells | |
+
+The cache rounds sharp edges by a fraction of a cell (convex edges in, concave edges out),
+as ImplicitCAM's measured for its stock; no ray passes through the model. The 1,000-hole
+plate reads faster on the CPU than the GPU: the CPU's box tree reads a few holes per node,
+the kernel all 1,000 (per-brick operand lists are next).
 
 ## Building
 

@@ -138,6 +138,32 @@ contouring, a reference picture, and the CLI.
   half-cell grid offset was tried first and removed: it dodged the alignment instead of
   handling it.
 
+### M1: the viewer (first cut, 2026-11-27)
+
+`crates/isc-view`, ported from ImplicitCAM's icam-sim at 5aa4c06: the part cache's layout,
+box decisions, 16-bit packing, air skips and placement (`cache.rs`), and the caster's part
+view (`caster.wgsl`: the brick walk, the exact in-cell cubic hit, the smooth lit normal, the
+level stitching). Brick reading is ImpliSCAD's: a `FieldSource` trait, implemented by the
+model's generated kernel with double-precision re-reads near the surface. No node is stored
+as zero: the zero rule's side is stored a step off, so the caster draws no cracks or skins.
+The window bakes coarse to fine in the background as the view moves and reloads the model
+when its file changes. `view --shot --check` compares every pixel's ray with the exact
+field (README table).
+
+Still to do for M1:
+- **Per-brick operand lists** (Keeter's per-tile pruning): the kernel evaluates every union
+  operand at every node, so the 1,000-hole plate reads slower on the GPU than the CPU.
+- **Kept box decisions and scrolling**: the cache keeps bricks across placements, but
+  decides a placed level's boxes anew; icam-sim keeps box decisions too and scrolls a level
+  by the side it gained.
+- **Local frames on the GPU**: the kernel reads in model coordinates; fine levels far from
+  the origin want a frame per brick, as ImplicitCAM's kernels use.
+- **The thin-feature floor**: icam-sim refines features thinner than a cell; for CAD input it
+  needs a floor tied to the view (near-coincident faces leave 1e-13 mm slivers).
+- **Picking and a panel**: the point under the mouse (the caster's `fs_hit` is there), and
+  the model's notes and errors in the window.
+- **Moving back**: once proven here, ImplicitCAM's part cache becomes one `FieldSource`.
+
 ### v1: OpenSCAD's remaining operations, and the viewer
 
 - **The conformance harness.** Run OpenSCAD over its own test corpus to `.csg`. Read every
@@ -157,15 +183,10 @@ contouring, a reference picture, and the CLI.
 - **`import()`**: STL, OBJ and 3MF as polyhedra with a box tree over their triangles, and
   STEP through ImplicitCAM's exact evaluator (`solid3::Exact`). No other implicit tool can
   import STEP exactly.
-- **The viewer**, ported from ImplicitCAM's `icam-sim` (its part cache, the caster and the
-  clipmap levels, behind a `FieldSource` trait): the sparse brick cache baked from the
-  generated kernel, exact in-cell ray hits, never meshed. The bake prunes per brick the way
-  Keeter's massively parallel rendering prunes per tile: each brick's kernel gets only the
-  operands whose 1-Lipschitz bound says they can matter there (icam-sim's stock cache
-  already bakes each brick from its own list of moves); today's kernel evaluates every
-  union operand at every point. Exact zeros go back to the CPU's `inside`. The cache's
-  thin-feature refinement needs a floor tied to the view, or CAD slivers left by
-  near-coincident faces (1e-13 mm) would be chased like CAM onion skins.
+- **The viewer**: M1 above, and its remaining items. The bake should prune per brick the
+  way Keeter's massively parallel rendering prunes per tile: each brick's kernel gets only
+  the operands whose 1-Lipschitz bound says they can matter there (icam-sim's stock cache
+  already bakes each brick from its own list of moves).
 - **3MF export** next to STL.
 
 ### v2: the language

@@ -1,0 +1,319 @@
+//! The caster on the GPU: its pipeline, the levels uploaded, frames drawn to a window or
+//! offscreen, and the points rays meet read back for checking.
+
+use bytemuck::{Pod, Zeroable};
+use isc_field::geom::V3;
+
+use crate::cache::{Level, MAX_LEVELS};
+
+/// An orbiting camera: about `target`, `dist` away, at `az` degrees about +z from +x and
+/// `el` above the xy plane, with a vertical field of view of `fov` degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    pub target: V3,
+    pub az: f64,
+    pub el: f64,
+    pub dist: f64,
+    pub fov: f64,
+}
+
+impl Camera {
+    /// A view of the whole box.
+    pub fn fit(b: isc_field::Aabb) -> Camera {
+        let radius = (b.size().len() / 2.0).max(1e-6);
+        let fov: f64 = 30.0;
+        Camera { target: b.center(), az: -60.0, el: 28.0, dist: radius / (fov.to_radians() / 2.0).sin() * 1.1, fov }
+    }
+
+    pub fn back(&self) -> V3 {
+        let (az, el) = (self.az.to_radians(), self.el.to_radians());
+        V3::new(el.cos() * az.cos(), el.cos() * az.sin(), el.sin())
+    }
+
+    pub fn eye(&self) -> V3 {
+        self.target + self.back() * self.dist
+    }
+
+    /// The unit vectors forward, right and up.
+    pub fn frame(&self) -> (V3, V3, V3) {
+        let fwd = -self.back();
+        let mut right = fwd.cross(V3::new(0.0, 0.0, 1.0)).unit();
+        if right.len() == 0.0 {
+            right = V3::new(1.0, 0.0, 0.0);
+        }
+        (fwd, right, right.cross(fwd))
+    }
+
+    /// A pixel's width at the target, mm, for a view `h_px` pixels high.
+    pub fn pixel(&self, h_px: u32) -> f64 {
+        self.dist * 2.0 * (self.fov.to_radians() / 2.0).tan() / h_px.max(1) as f64
+    }
+
+    /// The ray through the pixel at ndc (x, y) for a view of aspect w / h.
+    pub fn ray(&self, x: f64, y: f64, aspect: f64) -> V3 {
+        let (fwd, right, up) = self.frame();
+        let t = (self.fov.to_radians() / 2.0).tan();
+        (fwd + right * (x * t * aspect) + up * (y * t)).unit()
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ViewU {
+    right: [f32; 4],
+    up: [f32; 4],
+    fwd: [f32; 4],
+    eye: [f32; 4],
+    light: [f32; 4],
+    base: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LevelU {
+    lo: [f32; 4],
+    dims: [u32; 4],
+    at: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LevelsU {
+    count: [u32; 4],
+    level: [LevelU; MAX_LEVELS],
+}
+
+fn f4(v: V3, w: f64) -> [f32; 4] {
+    [v.x as f32, v.y as f32, v.z as f32, w as f32]
+}
+
+/// A device and queue with no window, for shots and checks.
+pub fn headless() -> Result<(wgpu::Device, wgpu::Queue, String), String> {
+    pollster::block_on(async {
+        let mut found = None;
+        for backends in [wgpu::Backends::VULKAN, wgpu::Backends::all()] {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = backends;
+            let instance = wgpu::Instance::new(desc);
+            if let Ok(a) = instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }).await {
+                found = Some(a);
+                break;
+            }
+        }
+        let adapter = found.ok_or("no GPU adapter")?;
+        let info = adapter.get_info();
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor { label: Some("isc-view"), required_features: wgpu::Features::empty(), required_limits: adapter.limits(), ..Default::default() })
+            .await
+            .map_err(|e| format!("no GPU device: {e}"))?;
+        Ok((device, queue, format!("{} ({:?})", info.name, info.backend)))
+    })
+}
+
+pub struct Renderer {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    pick: wgpu::RenderPipeline,
+    view: wgpu::Buffer,
+    levels: wgpu::Buffer,
+    map: wgpu::Buffer,
+    atlas: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+    /// The model's frame: coordinates on the GPU are from here.
+    pub origin: V3,
+}
+
+impl Renderer {
+    /// Draws into targets of `format`.
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat) -> Renderer {
+        let slot = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let storage = wgpu::BufferBindingType::Storage { read_only: true };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("caster"),
+            entries: &[slot(0, wgpu::BufferBindingType::Uniform), slot(1, wgpu::BufferBindingType::Uniform), slot(2, storage), slot(3, storage)],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("caster"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("caster"), source: wgpu::ShaderSource::Wgsl(include_str!("caster.wgsl").into()) });
+        let make = |format: wgpu::TextureFormat, entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("caster"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make(format, "fs");
+        let pick = make(wgpu::TextureFormat::Rgba32Float, "fs_hit");
+        let uniform = |label: &str, size: usize| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let view = uniform("view", std::mem::size_of::<ViewU>());
+        let levels = uniform("levels", std::mem::size_of::<LevelsU>());
+        let empty = |label: &str| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let (map, atlas) = (empty("brick map"), empty("brick atlas"));
+        let bind = Self::bind(&device, &layout, [&view, &levels, &map, &atlas]);
+        queue.write_buffer(&levels, 0, bytemuck::bytes_of(&LevelsU::zeroed()));
+        Renderer { device, queue, layout, pipeline, pick, view, levels, map, atlas, bind, origin: V3::ZERO }
+    }
+
+    fn bind(dev: &wgpu::Device, layout: &wgpu::BindGroupLayout, b: [&wgpu::Buffer; 4]) -> wgpu::BindGroup {
+        dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("caster"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: b[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: b[1].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: b[2].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: b[3].as_entire_binding() },
+            ],
+        })
+    }
+
+    /// Draws these levels (finest first), in the frame of `origin`.
+    pub fn upload(&mut self, levels: &[&Level], origin: V3) {
+        self.origin = origin;
+        let mut maps: Vec<u32> = Vec::new();
+        let mut atlas: Vec<u32> = Vec::new();
+        let mut u = LevelsU::zeroed();
+        let n = levels.len().min(MAX_LEVELS);
+        u.count = [n as u32, 0, 0, 0];
+        for (i, lv) in levels.iter().take(n).enumerate() {
+            u.level[i] = LevelU {
+                lo: f4(lv.lo - origin, lv.h),
+                dims: [lv.nb[0] as u32, lv.nb[1] as u32, lv.nb[2] as u32, maps.len() as u32],
+                at: [(atlas.len() / crate::cache::WORDS) as u32, 0, 0, 0],
+            };
+            maps.extend_from_slice(&lv.map);
+            atlas.extend_from_slice(&lv.atlas);
+        }
+        let make = |label: &str, data: &[u32], old: &wgpu::Buffer| {
+            let bytes = (data.len().max(4) * 4) as u64;
+            if bytes <= old.size() {
+                return None;
+            }
+            Some(self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes.next_power_of_two(), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }))
+        };
+        let (m, a) = (make("brick map", &maps, &self.map), make("brick atlas", &atlas, &self.atlas));
+        if m.is_some() || a.is_some() {
+            if let Some(m) = m {
+                self.map = m;
+            }
+            if let Some(a) = a {
+                self.atlas = a;
+            }
+            self.bind = Self::bind(&self.device, &self.layout, [&self.view, &self.levels, &self.map, &self.atlas]);
+        }
+        if !maps.is_empty() {
+            self.queue.write_buffer(&self.map, 0, bytemuck::cast_slice(&maps));
+        }
+        if !atlas.is_empty() {
+            self.queue.write_buffer(&self.atlas, 0, bytemuck::cast_slice(&atlas));
+        }
+        self.queue.write_buffer(&self.levels, 0, bytemuck::bytes_of(&u));
+    }
+
+    /// Sets the camera for a view of w x h pixels.
+    pub fn set_view(&self, cam: &Camera, w: u32, h: u32) {
+        let (fwd, right, up) = cam.frame();
+        let t = (cam.fov.to_radians() / 2.0).tan();
+        let aspect = w.max(1) as f64 / h.max(1) as f64;
+        let light = (cam.back() + right * -0.6 + up * 0.9).unit();
+        let v = ViewU {
+            right: f4(right * (t * aspect), 0.0),
+            up: f4(up * t, 0.0),
+            fwd: f4(fwd, 0.0),
+            eye: f4(cam.eye() - self.origin, 0.0),
+            light: f4(light, 0.0),
+            base: [0.56, 0.64, 0.74, 1.0],
+        };
+        self.queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&v));
+    }
+
+    fn pass(&self, enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline) {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("caster"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Draws a frame into `target`.
+    pub fn draw(&self, target: &wgpu::TextureView) {
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        self.pass(&mut enc, target, &self.pipeline);
+        self.queue.submit([enc.finish()]);
+    }
+
+    fn offscreen(&self, w: u32, h: u32, format: wgpu::TextureFormat, texel: u32, pipeline: &wgpu::RenderPipeline) -> Result<Vec<u8>, String> {
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let tv = tex.create_view(&Default::default());
+        let row = (w * texel).div_ceil(256) * 256;
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: (row * h) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("offscreen") });
+        self.pass(&mut enc, &tv, pipeline);
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(60)) }).map_err(|e| format!("GPU did not finish: {e}"))?;
+        let data = slice.get_mapped_range().map_err(|e| format!("readback: {e:?}"))?;
+        let mut out = Vec::with_capacity((w * h * texel) as usize);
+        for y in 0..h {
+            let o = (y * row) as usize;
+            out.extend_from_slice(&data[o..o + (w * texel) as usize]);
+        }
+        Ok(out)
+    }
+
+    /// A frame offscreen, as RGB rows from the top. The renderer must have been made for
+    /// `Rgba8Unorm`.
+    pub fn shot(&self, w: u32, h: u32) -> Result<Vec<u8>, String> {
+        let rgba = self.offscreen(w, h, wgpu::TextureFormat::Rgba8Unorm, 4, &self.pipeline)?;
+        Ok(rgba.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect())
+    }
+
+    /// What each pixel's ray meets, as (point in the model's frame, t), t = -1 for nothing.
+    pub fn hits(&self, w: u32, h: u32) -> Result<Vec<[f32; 4]>, String> {
+        let raw = self.offscreen(w, h, wgpu::TextureFormat::Rgba32Float, 16, &self.pick)?;
+        Ok(bytemuck::pod_collect_to_vec::<u8, [f32; 4]>(&raw))
+    }
+}

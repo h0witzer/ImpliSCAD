@@ -7,6 +7,7 @@ members = [
     "crates/isc-render",
     "crates/isc-wgsl",
     "crates/isc-gpu",
+    "crates/isc-view",
     "crates/isc-cli",
 ]
 
@@ -23,6 +24,7 @@ isc-mesh = { path = "crates/isc-mesh" }
 isc-render = { path = "crates/isc-render" }
 isc-wgsl = { path = "crates/isc-wgsl" }
 isc-gpu = { path = "crates/isc-gpu" }
+isc-view = { path = "crates/isc-view" }
 rayon = "1.12.0"
 
 [profile.release]
