@@ -4,6 +4,7 @@
 //! Left drag orbits, right or middle drag pans, the wheel zooms toward the target. F fits
 //! the model, R reads the file again, Escape closes.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -38,8 +39,14 @@ enum Back {
     Error(String),
 }
 
-/// The baker: owns the cache, takes the latest ask, bakes coarse to fine and sends each
-/// stage, so the view fills in rather than waiting for the finest level.
+/// The baker: owns the cache and the levels drawn, and keeps them up with the view.
+///
+/// The model does not change between reloads, so a level's values are right wherever it
+/// was placed; only where it lies goes stale. So the window always draws the newest level
+/// of each cell size the baker has (a level placed anew is drawn from the one before until
+/// it comes, as icam-sim draws its part), a level is baked again only when its placement
+/// changed (orbiting changes none), coarse to fine, and the baker turns to a newer view
+/// between levels rather than finishing one that is out of date.
 fn baker(load: Loader, gpu: bool, asks: Receiver<Ask>, back: Sender<Back>, wake: EventLoopProxy<()>) {
     let send = |b: Back| {
         let _ = back.send(b);
@@ -47,11 +54,19 @@ fn baker(load: Loader, gpu: bool, asks: Receiver<Ask>, back: Sender<Back>, wake:
     };
     let mut cache: Option<Cache<Model>> = None;
     let mut view: Option<(Camera, u32)> = None;
+    // The levels drawn, by cell exponent (finest first).
+    let mut drawn: BTreeMap<i32, Arc<Level>> = BTreeMap::new();
+    let mut pending: Vec<Ask> = Vec::new();
     loop {
-        // Block for the first ask, then take every one already waiting.
-        let Ok(first) = asks.recv() else { return };
+        if pending.is_empty() {
+            match asks.recv() {
+                Ok(a) => pending.push(a),
+                Err(_) => return,
+            }
+        }
+        pending.extend(asks.try_iter());
         let mut reload = cache.is_none();
-        for a in std::iter::once(first).chain(asks.try_iter()) {
+        for a in pending.drain(..) {
             match a {
                 Ask::View { cam, h_px } => view = Some((cam, h_px)),
                 Ask::Reload => reload = true,
@@ -66,6 +81,8 @@ fn baker(load: Loader, gpu: bool, asks: Receiver<Ask>, back: Sender<Back>, wake:
                     let c = Cache::new(Model::new(solid, gpu));
                     send(Back::Model(c.bounds()));
                     cache = Some(c);
+                    // A new model: nothing drawn stands.
+                    drawn.clear();
                 }
                 Err(e) => {
                     send(Back::Error(e));
@@ -83,19 +100,41 @@ fn baker(load: Loader, gpu: bool, asks: Receiver<Ask>, back: Sender<Back>, wake:
         }
         let floor = (b.size().len() * 1e-6).log2().floor() as i32;
         let plan = crate::cache::levels_for(b, cam.target, cam.pixel(h_px), floor);
+        // Levels of sizes the view no longer wants go; the rest stay drawn until replaced.
+        let wanted: Vec<i32> = plan.iter().map(|p| p.0).collect();
+        let before = drawn.len();
+        drawn.retain(|e, _| wanted.contains(e));
+        let todo: Vec<(i32, V3, [i64; 3])> = plan.iter().rev().copied().filter(|&(e, lo, nb)| drawn.get(&e).is_none_or(|l| l.lo != lo || l.nb != nb)).collect();
+        if todo.is_empty() {
+            if drawn.len() != before {
+                send(Back::Levels(drawn.values().cloned().collect(), status(&drawn, None)));
+            }
+            continue;
+        }
         let t0 = Instant::now();
-        let mut done: Vec<Arc<Level>> = Vec::new();
-        let mut bricks = 0;
-        // Coarsest first; stop early when a newer view is waiting.
-        for &(e, lo, nb) in plan.iter().rev() {
-            let (lv, rep) = c.level(e, lo, nb);
-            bricks += lv.bricks_with_values();
-            done.insert(0, Arc::new(lv));
-            let title = format!("{} levels, {} bricks, {:.2} s{}", done.len(), bricks, t0.elapsed().as_secs_f64(), if done.len() < plan.len() { " (baking)" } else { "" });
-            let _ = rep;
-            send(Back::Levels(done.clone(), title));
+        for (i, &(e, lo, nb)) in todo.iter().enumerate() {
+            let (lv, _) = c.level(e, lo, nb);
+            drawn.insert(e, Arc::new(lv));
+            let left = todo.len() - i - 1;
+            send(Back::Levels(drawn.values().cloned().collect(), status(&drawn, Some((t0.elapsed().as_secs_f64(), left)))));
+            // A newer view waiting: turn to it, keeping what is baked.
+            pending.extend(asks.try_iter());
+            if !pending.is_empty() {
+                break;
+            }
         }
     }
+}
+
+fn status(drawn: &BTreeMap<i32, Arc<Level>>, baking: Option<(f64, usize)>) -> String {
+    let bricks: usize = drawn.values().map(|l| l.bricks_with_values()).sum();
+    let finest = drawn.values().next().map_or(0.0, |l| l.h);
+    let tail = match baking {
+        Some((t, 0)) => format!(", baked in {t:.2} s"),
+        Some((t, left)) => format!(", baking ({left} to go, {t:.1} s)"),
+        None => String::new(),
+    };
+    format!("{} levels, finest {finest} mm, {bricks} bricks{tail}", drawn.len())
 }
 
 struct Gfx {
@@ -119,12 +158,26 @@ struct App {
     stamp: Option<SystemTime>,
     next_look: Instant,
     status: String,
+    /// When the camera last moved and the baker has not been told: it is told once the
+    /// camera has been still for `SETTLE`, not on every mouse event.
+    moved: Option<Instant>,
 }
+
+/// How long the camera must be still before the baker is asked for its view.
+const SETTLE: Duration = Duration::from_millis(120);
 
 impl App {
     fn ask(&self) {
         if let (Some(cam), Some(g)) = (self.cam, &self.gfx) {
             let _ = self.asks.send(Ask::View { cam, h_px: g.config.height });
+        }
+    }
+
+    /// The camera moved: the frame is drawn now, the baker told once it settles.
+    fn moved(&mut self) {
+        self.moved = Some(Instant::now());
+        if let Some(g) = &self.gfx {
+            g.window.request_redraw();
         }
     }
 
@@ -209,12 +262,13 @@ impl ApplicationHandler<()> for App {
                     self.ask();
                 }
                 Back::Levels(levels, status) => {
+                    let mut dropped = 0;
                     if let Some(g) = &mut self.gfx {
                         let refs: Vec<&Level> = levels.iter().map(|l| l.as_ref()).collect();
                         let origin = levels.last().map_or(V3::ZERO, |l| l.lo);
-                        g.r.upload(&refs, origin);
+                        dropped = g.r.upload(&refs, origin);
                     }
-                    self.status = status;
+                    self.status = if dropped > 0 { format!("{status}; {dropped} finest levels left out (GPU memory)") } else { status };
                     dirty = true;
                 }
                 Back::Error(e) => {
@@ -243,7 +297,16 @@ impl ApplicationHandler<()> for App {
                 self.stamp = stamp;
             }
         }
-        el.set_control_flow(ControlFlow::WaitUntil(self.next_look));
+        let mut wake = self.next_look;
+        if let Some(t) = self.moved {
+            if t.elapsed() >= SETTLE {
+                self.moved = None;
+                self.ask();
+            } else {
+                wake = wake.min(t + SETTLE);
+            }
+        }
+        el.set_control_flow(ControlFlow::WaitUntil(wake));
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
@@ -255,10 +318,9 @@ impl ApplicationHandler<()> for App {
                         g.config.width = s.width;
                         g.config.height = s.height;
                         g.surface.configure(&g.r.device, &g.config);
-                        g.window.request_redraw();
                     }
                 }
-                self.ask();
+                self.moved();
             }
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::MouseInput { state, button, .. } => {
@@ -279,8 +341,8 @@ impl ApplicationHandler<()> for App {
                             cam.target = cam.target - right * (dx * px) + up * (dy * px);
                         }
                     }
+                    self.moved = Some(Instant::now());
                     g.window.request_redraw();
-                    self.ask();
                 }
                 self.at = Some(p);
             }
@@ -289,11 +351,10 @@ impl ApplicationHandler<()> for App {
                     MouseScrollDelta::LineDelta(_, y) => y as f64,
                     MouseScrollDelta::PixelDelta(p) => p.y / 60.0,
                 };
-                if let (Some(cam), Some(g)) = (self.cam.as_mut(), &self.gfx) {
+                if let Some(cam) = self.cam.as_mut() {
                     cam.dist *= 0.85f64.powf(steps);
-                    g.window.request_redraw();
                 }
-                self.ask();
+                self.moved();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => match event.logical_key {
                 Key::Named(NamedKey::Escape) => el.exit(),
@@ -320,6 +381,6 @@ pub fn run(file: std::path::PathBuf, load: Loader, gpu: bool) -> Result<(), Stri
     std::thread::spawn(move || baker(load, gpu, ask_rx, back_tx, wake));
     let name = file.file_name().map_or_else(|| "model".into(), |n| n.to_string_lossy().into_owned());
     let stamp = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
-    let mut app = App { name, gfx: None, cam: None, asks: ask_tx, back: back_rx, held: None, at: None, file, stamp, next_look: Instant::now(), status: "reading".into() };
+    let mut app = App { name, gfx: None, cam: None, asks: ask_tx, back: back_rx, held: None, at: None, file, stamp, next_look: Instant::now(), status: "reading".into(), moved: None };
     el.run_app(&mut app).map_err(|e| format!("the window failed: {e}"))
 }

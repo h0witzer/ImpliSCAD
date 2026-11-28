@@ -123,11 +123,19 @@ pub struct Renderer {
     bind: wgpu::BindGroup,
     /// The model's frame: coordinates on the GPU are from here.
     pub origin: V3,
+    /// The most bytes the brick atlas may take on the GPU: 256 MB, or less where the
+    /// device allows less (an integrated GPU shares memory with everything else).
+    budget: u64,
 }
 
 impl Renderer {
     /// Draws into targets of `format`.
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat) -> Renderer {
+        // A GPU error is reported, not a panic: an upload the device cannot take should cost
+        // the frame, not the window.
+        device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| eprintln!("GPU error: {e}")));
+        let lim = device.limits();
+        let budget = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size).min(256 << 20);
         let slot = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
@@ -168,7 +176,7 @@ impl Renderer {
         let (map, atlas) = (empty("brick map"), empty("brick atlas"));
         let bind = Self::bind(&device, &layout, [&view, &levels, &map, &atlas]);
         queue.write_buffer(&levels, 0, bytemuck::bytes_of(&LevelsU::zeroed()));
-        Renderer { device, queue, layout, pipeline, pick, view, levels, map, atlas, bind, origin: V3::ZERO }
+        Renderer { device, queue, layout, pipeline, pick, view, levels, map, atlas, bind, origin: V3::ZERO, budget }
     }
 
     fn bind(dev: &wgpu::Device, layout: &wgpu::BindGroupLayout, b: [&wgpu::Buffer; 4]) -> wgpu::BindGroup {
@@ -184,9 +192,24 @@ impl Renderer {
         })
     }
 
-    /// Draws these levels (finest first), in the frame of `origin`.
-    pub fn upload(&mut self, levels: &[&Level], origin: V3) {
+    /// Draws these levels (finest first), in the frame of `origin`, as many as fit the
+    /// budget: counted from the coarsest, which covers the whole model, so a view that
+    /// does not fit loses its finest detail, never its coverage. Returns how many levels
+    /// were left out.
+    pub fn upload(&mut self, levels: &[&Level], origin: V3) -> usize {
         self.origin = origin;
+        let mut words = 0usize;
+        let mut keep = 0;
+        for lv in levels.iter().rev() {
+            let more = lv.atlas.len() + lv.map.len();
+            if keep > 0 && ((words + more) * 4) as u64 > self.budget {
+                break;
+            }
+            words += more;
+            keep += 1;
+        }
+        let dropped = levels.len() - keep;
+        let levels = &levels[dropped..];
         let mut maps: Vec<u32> = Vec::new();
         let mut atlas: Vec<u32> = Vec::new();
         let mut u = LevelsU::zeroed();
@@ -206,7 +229,10 @@ impl Renderer {
             if bytes <= old.size() {
                 return None;
             }
-            Some(self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes.next_power_of_two(), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }))
+            // What is needed and a quarter more, so a slightly larger view does not take a
+            // new buffer, within the budget.
+            let size = (bytes + bytes / 4).min(self.budget.max(bytes)).next_multiple_of(16);
+            Some(self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }))
         };
         let (m, a) = (make("brick map", &maps, &self.map), make("brick atlas", &atlas, &self.atlas));
         if m.is_some() || a.is_some() {
@@ -225,6 +251,7 @@ impl Renderer {
             self.queue.write_buffer(&self.atlas, 0, bytemuck::cast_slice(&atlas));
         }
         self.queue.write_buffer(&self.levels, 0, bytemuck::bytes_of(&u));
+        dropped
     }
 
     /// Sets the camera for a view of w x h pixels.

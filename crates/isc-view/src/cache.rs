@@ -46,6 +46,8 @@ pub const SKIP: u32 = 0xffff_0000;
 pub const LEVEL_BRICKS: i64 = 64;
 /// Levels drawn at once, at most (the caster's array).
 pub const MAX_LEVELS: usize = 16;
+/// Bricks whose nodes are read in one batch (about 1.5M nodes).
+const READ_BRICKS: usize = 2048;
 /// Bricks kept across placements, at most, before the store starts again.
 const KEPT: usize = 1 << 17;
 
@@ -299,22 +301,24 @@ impl<S: FieldSource> Cache<S> {
         }
         report.bricks_kept = have.len();
         report.bricks_read = todo.len();
-        let pts: Vec<V3> = todo
-            .iter()
-            .flat_map(|&b| {
-                let p0 = first(b);
-                (0..NODES).map(move |n| {
-                    let (x, y, z) = ((n as i64) % NB, (n as i64 / NB) % NB, n as i64 / (NB * NB));
-                    p0 + V3::new(h * x as f64, h * y as f64, h * z as f64)
+        // Read in batches of bricks, so a level's memory stays bounded however much
+        // surface it holds (a level of a plate of holes is tens of thousands of bricks,
+        // millions of nodes, and one batch of them all failed to allocate).
+        let mut fresh: Vec<Brick> = Vec::with_capacity(todo.len());
+        for batch in todo.chunks(READ_BRICKS) {
+            let pts: Vec<V3> = batch
+                .iter()
+                .flat_map(|&b| {
+                    let p0 = first(b);
+                    (0..NODES).map(move |n| {
+                        let (x, y, z) = ((n as i64) % NB, (n as i64 / NB) % NB, n as i64 / (NB * NB));
+                        p0 + V3::new(h * x as f64, h * y as f64, h * z as f64)
+                    })
                 })
-            })
-            .collect();
-        report.nodes = pts.len();
-        let vals = if pts.is_empty() { Vec::new() } else { self.src.read(&pts) };
-        let fresh: Vec<Brick> = todo
-            .par_iter()
-            .enumerate()
-            .map(|(i, _)| {
+                .collect();
+            report.nodes += pts.len();
+            let vals = self.src.read(&pts);
+            fresh.par_extend(batch.par_iter().enumerate().map(|(i, _)| {
                 let vs = &vals[i * NODES..(i + 1) * NODES];
                 let ps = &pts[i * NODES..(i + 1) * NODES];
                 let q: Vec<i16> = vs.iter().zip(ps).map(|(&v, &p)| quantize(v, clamp, || self.src.inside(p))).collect();
@@ -329,8 +333,8 @@ impl<S: FieldSource> Cache<S> {
                     }
                     Brick::Words(w)
                 }
-            })
-            .collect();
+            }));
+        }
         {
             let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
             if kept.len() + fresh.len() > KEPT {

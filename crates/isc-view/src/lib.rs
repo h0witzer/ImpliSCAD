@@ -49,7 +49,7 @@ pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), gpu_reads: bo
     let mut r = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
     let refs: Vec<&cache::Level> = levels.iter().map(|l| &l.0).collect();
     let origin = levels.last().map_or(V3::ZERO, |l| l.0.lo);
-    r.upload(&refs, origin);
+    let dropped = r.upload(&refs, origin);
     r.set_view(&cam, w, h);
     let t = std::time::Instant::now();
     let rgb = r.shot(w, h)?;
@@ -57,9 +57,10 @@ pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), gpu_reads: bo
     let cells: Vec<String> = levels.iter().map(|l| format!("{}", l.0.h)).collect();
     let reads = cache.src.adapter.clone().unwrap_or_else(|| "the CPU".into());
     let line = format!(
-        "{adapter}: {} levels (cells {} mm), {bricks} bricks with values, {nodes} nodes read on {reads} in {bake:.2} s; frame {w} x {h} in {:.0} ms",
+        "{adapter}: {} levels (cells {} mm{}), {bricks} bricks with values, {nodes} nodes read on {reads} in {bake:.2} s; frame {w} x {h} in {:.0} ms",
         levels.len(),
         cells.join(", "),
+        if dropped > 0 { format!("; the finest {dropped} left out for GPU memory") } else { String::new() },
         1e3 * draw
     );
     Ok(Shot { cache, renderer: r, cam, rgb, line })
