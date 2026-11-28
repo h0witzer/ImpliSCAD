@@ -16,11 +16,17 @@
 //!   version reaches the window only once complete (`publish`), so the view sharpens a
 //!   level at a time, never as a patchwork of cell sizes; only the coarsest level's first
 //!   version is shown as it comes, so the screen is never empty.
+//! - **Splits are kept too** (`Chunk`): how a level's space splits into air, material and
+//!   bricks to read, with each brick's tape, depends on the model alone, so it is kept in
+//!   chunks of 8 x 8 x 8 bricks on the level's grid. A level placed anew (the view moved)
+//!   splits only the chunks it gains, as a game's clipmap scrolls; which bricks it wants (in
+//!   view, outside the finer level) is chosen again, every level at once.
 //! - **A slot is reused only once no drawn map points at it.** Slots evicted from bricks no
 //!   current level uses wait until the window has applied a publish made after they were
 //!   dropped (`applied`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -30,7 +36,7 @@ use isc_tape::Op;
 use rayon::prelude::*;
 
 use crate::bake::{GpuBake, BATCH, MAX_OPS, NOT_AIR, NOT_SOLID};
-use crate::cache::{clamp_of, levels_for, node_at, skips, Brick, Cache, Descent, ABSENT, AIR, B, LEVEL_BRICKS, MAX_LEVELS, NODES, SKIP, SOLID, WORDS};
+use crate::cache::{clamp_of, levels_for, node_at, skips, Brick, Cache, ABSENT, AIR, B, LEVEL_BRICKS, MAX_LEVELS, NODES, SKIP, SOLID, WORDS};
 use crate::source::{FieldSource, Model, Read};
 
 /// Bricks a step bakes: a few milliseconds of GPU time, so frames keep coming while a view
@@ -49,6 +55,61 @@ enum Res {
 
 type Key = (i32, [i64; 3]);
 
+/// A quick hash for grid keys (Rust's default hash is made to resist attack, at a cost the
+/// planner pays on every brick).
+#[derive(Default)]
+struct Quick(u64);
+
+impl Hasher for Quick {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(w));
+        }
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_i64(&mut self, x: i64) {
+        self.write_u64(x as u64);
+    }
+    fn write_i32(&mut self, x: i32) {
+        self.write_u64(x as u64);
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(x as u64);
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+}
+
+type QuickMap<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
+
+/// A level's bricks chosen for a view: its exponent, its map, the bricks to bake, and how
+/// many it found baked.
+type Chosen = (i32, Vec<u32>, Vec<[i64; 3]>, usize);
+
+/// Bricks to a chunk's side.
+const CHUNK: i64 = 8;
+/// Chunks kept, at most, before the store of them starts again.
+const CHUNKS: usize = 20_000;
+
+/// How a chunk of a level splits (`Cache::descend` over it): each brick's map entry (boxes
+/// decided whole AIR or SOLID) and, for the bricks to read, its tape.
+struct Chunk {
+    map: Vec<u32>,
+    tapes: Vec<Option<Arc<Vec<Op>>>>,
+}
+
+fn chunk_at(b: [i64; 3]) -> usize {
+    (b[0] + CHUNK * (b[1] + CHUNK * b[2])) as usize
+}
+
 struct Placed {
     /// Which of its cell size's two map regions this version is written to.
     side: u32,
@@ -56,14 +117,15 @@ struct Placed {
     lo: V3,
     nb: [i64; 3],
     g0: [i64; 3],
-    /// The descent's map (boxes decided whole), the bricks it would read, and their tapes:
-    /// kept, so a view that moves without moving the level only chooses bricks again.
+    /// The split's map (boxes decided whole), the bricks it would read, and their tapes
+    /// (by map entry): kept, so a view that moves without moving the level only chooses
+    /// bricks again.
     base: Vec<u32>,
     read: Vec<[i64; 3]>,
     map: Vec<u32>,
     /// Bricks still to bake, the nearest the view's center last.
     todo: Vec<[i64; 3]>,
-    tapes: HashMap<[i64; 3], Arc<Vec<Op>>>,
+    tapes: Vec<Option<Arc<Vec<Op>>>>,
     dirty: bool,
 }
 
@@ -274,8 +336,10 @@ pub struct Store {
     free: Vec<u32>,
     /// Slots free once the window has applied this publish.
     waiting: Vec<(u64, u32)>,
-    resident: HashMap<Key, Res>,
-    owner: HashMap<u32, Key>,
+    resident: QuickMap<Key, Res>,
+    owner: QuickMap<u32, Key>,
+    /// Levels' splits, by chunk.
+    chunks: QuickMap<Key, Arc<Chunk>>,
     placed: BTreeMap<i32, Placed>,
     /// The versions on screen, by cell exponent.
     shown: BTreeMap<i32, Shown>,
@@ -337,8 +401,9 @@ impl Store {
             fresh: 0,
             free: Vec::new(),
             waiting: Vec::new(),
-            resident: HashMap::new(),
-            owner: HashMap::new(),
+            resident: QuickMap::default(),
+            owner: QuickMap::default(),
+            chunks: QuickMap::default(),
             placed: BTreeMap::new(),
             shown: BTreeMap::new(),
             gen: 0,
@@ -390,57 +455,141 @@ impl Store {
         self.placed.retain(|e, _| want.iter().any(|w| w.e == *e));
         self.shown.retain(|e, _| want.iter().any(|w| w.e == *e));
         let fresh: Vec<Choice> = want.iter().copied().filter(|c| self.placed.get(&c.e).is_none_or(|p| p.lo != c.lo || p.nb != c.nb)).collect();
-        let descents: Vec<(Choice, Descent)> = fresh.into_par_iter().map(|c| (c, self.cache.descend(c.e, c.lo, c.nb))).collect();
-        for (c, d) in descents {
-            let p = Placed { side: 0, h: 2f64.powi(c.e), lo: c.lo, nb: c.nb, g0: d.g0, base: d.map.clone(), read: d.read, map: d.map, todo: Vec::new(), tapes: d.tapes, dirty: true };
-            self.placed.insert(c.e, p);
-        }
-        let coarsest = want.last().map(|l| l.e);
-        for c in &want {
-            let p = self.placed.get_mut(&c.e).expect("placed above");
-            // The next version goes beside the one on screen.
-            p.side = self.shown.get(&c.e).map_or(0, |v| 1 - v.side);
-            p.map.clone_from(&p.base);
-            p.todo.clear();
-            let side = B as f64 * p.h;
-            let mut keyed: Vec<(f64, [i64; 3])> = Vec::new();
-            let mut found = 0;
-            for &bk in &p.read {
-                let i = p.at(bk);
-                let lo = p.first(bk);
-                let brick = isc_field::geom::Aabb::new(lo, lo + V3::new(side, side, side));
-                // The coarsest level keeps every brick: there is always a level to draw from,
-                // whatever the view turns to before it is planned again.
-                let wanted = match sight {
-                    Some(s) if Some(c.e) != coarsest => s.sees(brick) && !c.inner.is_some_and(|f| f.min.x <= brick.min.x && f.min.y <= brick.min.y && f.min.z <= brick.min.z && f.max.x >= brick.max.x && f.max.y >= brick.max.y && f.max.z >= brick.max.z),
-                    _ => true,
-                };
-                if !wanted {
-                    p.map[i] = ABSENT;
-                    continue;
-                }
-                let key = (c.e, [bk[0] + p.g0[0], bk[1] + p.g0[1], bk[2] + p.g0[2]]);
-                p.map[i] = match self.resident.get(&key) {
-                    Some(Res::Slot(s)) => *s,
-                    Some(Res::Air) => AIR,
-                    Some(Res::Solid) => SOLID,
-                    None => {
-                        keyed.push(((lo + V3::new(side, side, side) * 0.5 - at).len(), bk));
-                        ABSENT
+        // The chunks the fresh placements need and the store lacks: split, all at once.
+        let b = self.cache.bounds();
+        let grid = |e: i32, lo: V3| {
+            let h = 2f64.powi(e);
+            let (o, side) = (b.min - V3::new(h, h, h), B as f64 * h);
+            [((lo.x - o.x) / side).round() as i64, ((lo.y - o.y) / side).round() as i64, ((lo.z - o.z) / side).round() as i64]
+        };
+        let needed = |chunks: &QuickMap<Key, Arc<Chunk>>| {
+            let mut need: HashSet<Key, BuildHasherDefault<Quick>> = HashSet::default();
+            for c in &fresh {
+                let g0 = grid(c.e, c.lo);
+                let (c0, c1) = ([0, 1, 2].map(|k| g0[k].div_euclid(CHUNK)), [0, 1, 2].map(|k| (g0[k] + c.nb[k] - 1).div_euclid(CHUNK)));
+                for z in c0[2]..=c1[2] {
+                    for y in c0[1]..=c1[1] {
+                        for x in c0[0]..=c1[0] {
+                            if !chunks.contains_key(&(c.e, [x, y, z])) {
+                                need.insert((c.e, [x, y, z]));
+                            }
+                        }
                     }
-                };
-                if !matches!(p.map[i], ABSENT) {
-                    found += 1;
                 }
             }
-            self.stats.reused += found;
-            keyed.sort_by(|a, c| c.0.total_cmp(&a.0));
-            p.todo = keyed.into_iter().map(|(_, bk)| bk).collect();
-            // Air skips now, ABSENT counting as not air: they stay right as bricks come
-            // (one baked to air only leaves them shorter than they could be), and are worked
-            // out again once the level is whole.
-            skips(&mut p.map, p.nb);
+            need
+        };
+        let mut need = needed(&self.chunks);
+        if self.chunks.len() + need.len() > CHUNKS {
+            self.chunks.clear();
+            need = needed(&self.chunks);
+        }
+        let cache = &self.cache;
+        let made: Vec<(Key, Arc<Chunk>)> = need
+            .into_par_iter()
+            .map(|(e, cp)| {
+                let h = 2f64.powi(e);
+                let side = B as f64 * h;
+                let lo = b.min - V3::new(h, h, h) + V3::new(side * (cp[0] * CHUNK) as f64, side * (cp[1] * CHUNK) as f64, side * (cp[2] * CHUNK) as f64);
+                let d = cache.descend(e, lo, [CHUNK; 3]);
+                let mut tapes = vec![None; (CHUNK * CHUNK * CHUNK) as usize];
+                for (bk, t) in d.tapes {
+                    tapes[chunk_at(bk)] = Some(t);
+                }
+                ((e, cp), Arc::new(Chunk { map: d.map, tapes }))
+            })
+            .collect();
+        self.chunks.extend(made);
+        // Fresh placements put together from their chunks.
+        let chunks = &self.chunks;
+        let built: Vec<(i32, Placed)> = fresh
+            .par_iter()
+            .map(|c| {
+                let g0 = grid(c.e, c.lo);
+                let n = (c.nb[0] * c.nb[1] * c.nb[2]) as usize;
+                let (mut base, mut read, mut tapes) = (vec![AIR; n], Vec::new(), vec![None; n]);
+                for z in 0..c.nb[2] {
+                    for y in 0..c.nb[1] {
+                        for x in 0..c.nb[0] {
+                            let gp = [x + g0[0], y + g0[1], z + g0[2]];
+                            let ck = chunks.get(&(c.e, gp.map(|v| v.div_euclid(CHUNK)))).expect("split above");
+                            let li = chunk_at(gp.map(|v| v.rem_euclid(CHUNK)));
+                            let i = (x + c.nb[0] * (y + c.nb[1] * z)) as usize;
+                            base[i] = ck.map[li];
+                            if let Some(t) = &ck.tapes[li] {
+                                read.push([x, y, z]);
+                                tapes[i] = Some(t.clone());
+                            }
+                        }
+                    }
+                }
+                (c.e, Placed { side: 0, h: 2f64.powi(c.e), lo: c.lo, nb: c.nb, g0, base: base.clone(), read, map: base, todo: Vec::new(), tapes, dirty: true })
+            })
+            .collect();
+        self.placed.extend(built);
+        // Each level's bricks chosen: those it wants found baked or queued, nearest `at`
+        // first; every level at once.
+        let coarsest = want.last().map(|l| l.e);
+        let (placed, resident) = (&self.placed, &self.resident);
+        let chosen: Vec<Chosen> = want
+            .par_iter()
+            .map(|c| {
+                let p = &placed[&c.e];
+                let mut map = p.base.clone();
+                let side = B as f64 * p.h;
+                let mut keyed: Vec<(f64, [i64; 3])> = Vec::new();
+                let mut found = 0;
+                for &bk in &p.read {
+                    let i = p.at(bk);
+                    let lo = p.first(bk);
+                    let brick = isc_field::geom::Aabb::new(lo, lo + V3::new(side, side, side));
+                    // The coarsest level keeps every brick: there is always a level to draw
+                    // from, whatever the view turns to before it is planned again.
+                    let wanted = match sight {
+                        Some(s) if Some(c.e) != coarsest => s.sees(brick) && !c.inner.is_some_and(|f| f.min.x <= brick.min.x && f.min.y <= brick.min.y && f.min.z <= brick.min.z && f.max.x >= brick.max.x && f.max.y >= brick.max.y && f.max.z >= brick.max.z),
+                        _ => true,
+                    };
+                    if !wanted {
+                        map[i] = ABSENT;
+                        continue;
+                    }
+                    let key = (c.e, [bk[0] + p.g0[0], bk[1] + p.g0[1], bk[2] + p.g0[2]]);
+                    map[i] = match resident.get(&key) {
+                        Some(Res::Slot(s)) => {
+                            found += 1;
+                            *s
+                        }
+                        Some(Res::Air) => {
+                            found += 1;
+                            AIR
+                        }
+                        Some(Res::Solid) => {
+                            found += 1;
+                            SOLID
+                        }
+                        None => {
+                            keyed.push(((lo + V3::new(side, side, side) * 0.5 - at).len(), bk));
+                            ABSENT
+                        }
+                    };
+                }
+                keyed.sort_by(|a, c| c.0.total_cmp(&a.0));
+                // Air skips now, ABSENT counting as not air: they stay right as bricks come
+                // (one baked to air only leaves them shorter than they could be), and are
+                // worked out again once the level is whole.
+                skips(&mut map, p.nb);
+                (c.e, map, keyed.into_iter().map(|(_, bk)| bk).collect(), found)
+            })
+            .collect();
+        for (e, map, todo, found) in chosen {
+            let side = self.shown.get(&e).map_or(0, |v| 1 - v.side);
+            let p = self.placed.get_mut(&e).expect("placed above");
+            // The next version goes beside the one on screen.
+            p.side = side;
+            p.map = map;
+            p.todo = todo;
             p.dirty = true;
+            self.stats.reused += found;
         }
     }
 
@@ -470,6 +619,14 @@ impl Store {
                     boxes.iter().any(|x| !x.intersect(brick).is_empty())
                 };
                 let gone: Vec<Key> = self.resident.keys().filter(|k| hit(k)).copied().collect();
+                // Splits of chunks near what changed go too.
+                self.chunks.retain(|(e, cp), _| {
+                    let h = 2f64.powi(*e);
+                    let side = B as f64 * h * CHUNK as f64;
+                    let lo = b.min - V3::new(h, h, h) + V3::new(side * cp[0] as f64, side * cp[1] as f64, side * cp[2] as f64);
+                    let chunk = isc_field::geom::Aabb::new(lo, lo + V3::new(side, side, side)).grow(clamp_of(h));
+                    !boxes.iter().any(|x| !x.intersect(chunk).is_empty())
+                });
                 Some(gone.len()).inspect(|_| {
                     for k in &gone {
                         if let Some(Res::Slot(s)) = self.resident.remove(k) {
@@ -481,6 +638,7 @@ impl Store {
             }
         };
         if dropped.is_none() {
+            self.chunks.clear();
             for (s, _) in self.owner.drain() {
                 self.waiting.push((self.gen + 1, s));
             }
@@ -581,7 +739,7 @@ impl Store {
         let bricks: Vec<[i64; 3]> = (0..take).filter_map(|_| p.todo.pop()).collect();
         let (h, clamp) = (p.h, clamp_of(p.h));
         let tape = self.cache.src.tape().expect("a store's model has a tape");
-        let tapes: Vec<Arc<Vec<Op>>> = bricks.iter().map(|b| p.tapes[b].clone()).collect();
+        let tapes: Vec<Arc<Vec<Op>>> = bricks.iter().map(|&b| p.tapes[p.at(b)].clone().expect("a brick to read has a tape")).collect();
         let origins: Vec<V3> = bricks.iter().map(|&b| p.first(b)).collect();
         let (gpu, cpu): (Vec<usize>, Vec<usize>) = (0..bricks.len()).partition(|&i| tapes[i].len() <= MAX_OPS);
         let mut done: Vec<(usize, Res)> = Vec::with_capacity(bricks.len());

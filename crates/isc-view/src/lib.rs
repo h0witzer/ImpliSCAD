@@ -127,7 +127,7 @@ fn shot_store(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32)) -> Result<S
 /// and what a frame in the window can wait on while the view sharpens: the longest frame
 /// drawn meanwhile and the longest step's dispatch on the GPU. (The window's baker plans
 /// and does a step's CPU work on its own thread while frames go on.)
-pub fn drive(solid: Solid, (w, h): (u32, u32), steps: u32, factor: f64) -> Result<Vec<String>, String> {
+pub fn drive(solid: Solid, (w, h): (u32, u32), steps: u32, factor: f64, turn: Option<(f64, f64)>) -> Result<Vec<String>, String> {
     let (device, queue, adapter) = gpu::headless()?;
     let mut r = Renderer::new(device.clone(), queue.clone(), wgpu::TextureFormat::Rgba8Unorm);
     let mut store = store::Store::new(solid, device, queue, adapter.clone(), 256 << 20)?;
@@ -137,9 +137,17 @@ pub fn drive(solid: Solid, (w, h): (u32, u32), steps: u32, factor: f64) -> Resul
     }
     r.attach(&store.map, &store.atlas, store.origin);
     let mut cam = Camera::fit(b);
-    let mut out = vec![format!("{adapter}, {w} x {h}, zooms of {factor} toward the model under the middle of the view")];
+    if let Some((_, zoom)) = turn {
+        cam.dist /= zoom;
+    }
+    let mut out = vec![match turn {
+        Some((deg, zoom)) => format!("{adapter}, {w} x {h}, zoomed {zoom}x, turns of {deg} degrees about the center"),
+        None => format!("{adapter}, {w} x {h}, zooms of {factor} toward the model under the middle of the view"),
+    }];
     for step in 0..=steps {
-        if step > 0 {
+        if let (true, Some((deg, _))) = (step > 0, turn) {
+            cam.az += deg;
+        } else if step > 0 {
             r.set_view(&cam, w, h);
             let p = r.hit_at(&cam, w, h, w as f64 / 2.0, h as f64 / 2.0)?.unwrap_or(cam.target);
             cam.target = p + (cam.target - p) * factor;
@@ -170,7 +178,7 @@ pub fn drive(solid: Solid, (w, h): (u32, u32), steps: u32, factor: f64) -> Resul
         }
         let s = store.stats;
         out.push(format!(
-            "zoom {step}: full detail in {:.2} s ({frames} frames), {} bricks baked, {} found baked; plan {:.0} ms; longest frame while sharpening {:.0} ms, longest step on the GPU {:.0} ms (a frame in the window waits at most about their sum; here, steps and frames in turn, {:.0} ms between frames); {} levels, finest {} mm",
+            "step {step}: full detail in {:.2} s ({frames} frames), {} bricks baked, {} found baked; plan {:.0} ms; longest frame while sharpening {:.0} ms, longest step on the GPU {:.0} ms (a frame in the window waits at most about their sum; here, steps and frames in turn, {:.0} ms between frames); {} levels, finest {} mm",
             t0.elapsed().as_secs_f64(),
             s.baked - before.baked,
             s.reused - before.reused,

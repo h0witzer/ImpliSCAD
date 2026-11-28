@@ -16,7 +16,8 @@ commands:
          [--check]          with --shot: every ray against the exact field
          [--bench <n>]      with --shot: the GPU's time a frame over n frames (ISC_CASTER_FLAGS switches stages off)
          [--drive <n>]      headless: n zooms toward the model (each by --factor, 0.5), baked a step at a
-                            time with frames between, as the window does; times to full detail and between frames
+                            time with frames between, as the window does; times to full detail and between frames;
+                            with --turn <deg>, n turns about the center instead (at --zoom)
          [--cpu]            read the cache's bricks from their tapes on the CPU, not the GPU
          [--kernel]         read them point by point through the generated GPU kernel instead
                             (the path before M2, to compare against)
@@ -285,7 +286,8 @@ fn view(a: &Args) -> Result<(), String> {
     let check = a.flags.iter().any(|f| f.0 == "check");
     let solid = m.solid.clone();
     if let Some(n) = a.flag::<u32>("drive")? {
-        for line in isc_view::drive(m.solid, (w, h), n, a.flag::<f64>("factor")?.unwrap_or(0.5))? {
+        let turn = a.flag::<f64>("turn")?.map(|deg| (deg, a.flag::<f64>("zoom").ok().flatten().unwrap_or(1.0)));
+        for line in isc_view::drive(m.solid, (w, h), n, a.flag::<f64>("factor")?.unwrap_or(0.5), turn)? {
             println!("{line}");
         }
         return Ok(());

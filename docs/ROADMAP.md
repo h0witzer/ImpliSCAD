@@ -335,6 +335,22 @@ precision on the full model, exact zeros by the zero rule (M0).
    against 0.25 and the near holes sharp where the pivot's were blurs. Zooming costs more:
    41 to 61k bricks a zoom against 26 to 36k and 0.76 to 1.27 s to full detail against 0.49
    to 0.81 (`view --drive 5`), the price of the whole view sharp rather than its middle.
+   *Then, 2026-11-28:* a level is shown whole. Each cell size has two regions in the map
+   buffer, the version on screen and the next; a version reaches the window only once all
+   its bricks are baked (the coarsest level's first excepted, so the screen is never
+   empty), so the view sharpens a level at a time instead of as a patchwork of cell sizes
+   (which detail by distance, with more levels, made plain). Bricks the version on screen
+   uses are kept from eviction too. Same check and drive figures as before. And splits are
+   kept (scrolling): how a level splits, with each brick's tape, depends on the model alone,
+   so it is kept in chunks of 8 x 8 x 8 bricks on the level's grid, and a level placed anew
+   splits only the chunks it gains; which bricks each level wants is chosen again, every
+   level at once, with a quick hash for the grid keys. Planning time a zoom of the plate
+   (`view --drive 5`): 14, 12, 21, 28, 39 and 77 ms, against 17, 17, 39, 56, 70 and 148 ms.
+   Orbiting in turns of 10 degrees at 6x (`--drive 6 --turn 10 --zoom 6`): plans of 17 to
+   24 ms, and 9k to 24k bricks baked a turn (45k to 54k found), full detail in 0.22 to 0.49
+   s; the pivot's clipmaps bake nothing on a turn, the price of detail following the eye.
+   The map is still built whole for a placement (a parallel copy from the chunks); indexing
+   it by wraparound, as clipmaps do, is the next step if that shows.
 6. **Later, measured first:** a 3D texture atlas so the march samples in hardware with the
    exact in-cell solve only in the last cell; a depth buffer out.
 
