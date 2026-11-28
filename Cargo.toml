@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/isc-csg",
+    "crates/isc-scad",
     "crates/isc-field",
     "crates/isc-mesh",
     "crates/isc-render",
@@ -20,6 +21,7 @@ repository = "https://github.com/h0witzer/ImpliSCAD"
 
 [workspace.dependencies]
 isc-csg = { path = "crates/isc-csg" }
+isc-scad = { path = "crates/isc-scad" }
 isc-field = { path = "crates/isc-field" }
 isc-mesh = { path = "crates/isc-mesh" }
 isc-render = { path = "crates/isc-render" }

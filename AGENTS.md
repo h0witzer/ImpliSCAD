@@ -16,9 +16,17 @@ important ones:
   At exact zeros the value cannot tell a surface from a face two parts share (ROADMAP
   decision 8).
 - **Unsupported is an error, never an approximation.**
-- **OpenSCAD is a specification and a test oracle, not a source.** Do not paste, translate
-  or keep OpenSCAD code here (it is GPL-2.0-or-later, and the project is dual licensed).
-  The clone at `C:\Github\openscad` is for reading behaviour and running tests.
+- **OpenSCAD is a specification, a test oracle, and a source we may port from.** ImpliSCAD
+  is AGPL-3.0-only with no commercial license (that offering is ImplicitCAM's), and
+  OpenSCAD's GPL-2.0-or-later code may be combined with it under GPL-3.0. Code ported or
+  translated from OpenSCAD keeps its copyright notice and GPL-2.0-or-later grant in the file
+  it lands in, and the commit says where it came from. The clone at `C:\Github\openscad`
+  is the source; the nightly at `C:\Program Files\OpenSCAD (Nightly)\openscad.com` is the
+  oracle.
+- **OpenSCAD-derived code stays in `isc-scad`.** The renderer side (`isc-view`, `isc-tape`,
+  and anything else meant to go back into ImplicitCAM, which is offered under a commercial
+  license too) must contain none of it and must not depend on `isc-scad`. Write that side
+  fresh, as it is now.
 
 Building: stable Rust. On this machine no default toolchain is set, so run
 `cargo +1.99.1-x86_64-pc-windows-msvc test --workspace --release`. `cargo test` does not

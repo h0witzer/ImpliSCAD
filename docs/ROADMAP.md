@@ -88,21 +88,23 @@ Getting there:
 OpenSCAD's source is cloned at `C:\Github\openscad` (shallow, commit e11e0d0, 2026-11-26)
 for reference and as a test oracle.
 
-**Licensing.** OpenSCAD is GPL-2.0-or-later. Its code can legally be combined into an
-AGPL-3.0 project, but code ported from it is not ours to relicense. It could never be
-included in ImpliSCAD's commercial licenses, which is what the CLA exists to protect.
+**Licensing.** ImpliSCAD is AGPL-3.0-only and offers no commercial license (Derek,
+2026-11-28: the commercial offering is ImplicitCAM's, a separate scope). OpenSCAD is
+GPL-2.0-or-later: its code may be taken under GPL-3.0, whose section 13 lets it be combined
+with AGPL-3.0 code. So OpenSCAD code may be ported here.
 
-**So: OpenSCAD is a specification and a test oracle, not a source.**
-- Behaviour is matched by observation: run OpenSCAD and compare trees, values and pictures.
-- Where a precise rule must be copied (how `$fn`, `$fa` and `$fs` give fragments, how
-  `sphere` places its rings, `polygon` fill rules, the order `resize` applies), it is
-  written down as a rule in our own words, with OpenSCAD's output as the test, and
-  implemented fresh.
-- No OpenSCAD source is pasted, translated line by line, or kept in this repository.
-- The test corpus (`tests/data/scad`, 349 files) is used from the clone in place and is not
-  copied in.
-
-Derek decides whether that line is right.
+**So: OpenSCAD is a specification, a test oracle, and a source where porting is the better
+route** (the language's exact rules, `$fn`/`$fa`/`$fs` fragments, `sphere`'s rings,
+`polygon` fill rules, built-in functions).
+- Ported or translated code keeps OpenSCAD's copyright notice and its GPL-2.0-or-later grant
+  in the file it lands in, and the commit says where it came from.
+- Behaviour is still checked by observation: run OpenSCAD and compare trees, values and
+  pictures.
+- The test corpus (`tests/data/scad`, 349 files) is used from the clone in place.
+- **Ported code stays in `isc-scad`** (the language front end). The renderer side
+  (`isc-view`, `isc-tape`, and whatever else is meant to go back into ImplicitCAM, which is
+  also offered under a commercial license) contains none of it and does not depend on
+  `isc-scad` (Derek, 2026-11-28).
 
 ## Milestones
 
@@ -471,6 +473,27 @@ precision on the full model, exact zeros by the zero rule (M0).
 ### v2: the language
 
 The Rust evaluator and the field-native modules (above).
+
+*Evaluator, 2026-11-28* (`crates/isc-scad`, ported from OpenSCAD's src/core with its notice
+in each file). A `.scad` file is now evaluated in-process into the same tree of calls
+OpenSCAD's `.csg` export holds, so lowering is shared and OpenSCAD is the oracle;
+`ISC_EVAL=openscad` keeps the old route.
+- Lexer and parser from lexer.l and parser.y; `include` spliced at lex time, `use` per
+  file. All 541 corpus files parse but the four written not to.
+- Values, operators and number printing from Value.cc; contexts, lexical variables,
+  dynamic `$` variables (a stack of live contexts), user functions with OpenSCAD's tail
+  calls, closures, list comprehensions, user modules, `children()`, the control modules,
+  object methods, partial trees on error, all from the matching sources.
+- Builtin functions (builtin_functions.cc): 439 oracle cases match, values and warnings,
+  seeded `rands` included. Geometry modules (primitives, transforms, booleans, extrudes,
+  offset, color, import, surface, text, ...): 311 oracle cases match OpenSCAD's `.csg`.
+- The whole corpus (`tests/conformance.rs`, against OpenSCAD 2026.11.27's own export):
+  534 of 541 files give the same tree to six significant digits, 4 fail in both. Left:
+  `textmetrics()` and `dxf_dim()` (fonts and file reading), and Unicode identifier rules
+  (OpenSCAD rejects some identifiers this accepts).
+- Next: library interception (a call to a known library module, such as BOSL2's
+  threads, replaced by an exact field-native one) and the field-native modules; BOSL2 as
+  the next conformance set.
 
 ### Open problems
 

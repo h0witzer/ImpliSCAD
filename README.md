@@ -20,9 +20,10 @@ certified, and no holes.
 
 ## Status: v0
 
-v0 reads OpenSCAD's evaluated CSG tree (`openscad -o model.csg model.scad`). OpenSCAD runs
-the language (modules, loops, functions, `rotate`, `mirror`, `resize`) and ImpliSCAD takes
-the tree it leaves behind. From that tree it can:
+ImpliSCAD runs the OpenSCAD language itself: a `.scad` file is evaluated in-process into
+the same tree OpenSCAD's `.csg` export holds (534 of the 541 files in OpenSCAD's test corpus
+give OpenSCAD's tree exactly). A `.csg` file is read as it is, and `ISC_EVAL=openscad` has
+OpenSCAD evaluate a `.scad` file instead. From that tree it can:
 
 | Command | What it does |
 |---|---|
@@ -129,6 +130,7 @@ cargo run --release -p isc-cli -- render tests/fixtures/bracket.csg -o bracket.p
 | Path | Contents |
 |---|---|
 | `crates/isc-csg` | The reader for OpenSCAD's `.csg` tree, and its writer |
+| `crates/isc-scad` | The OpenSCAD language: parser, evaluator, builtin functions and modules, ported from OpenSCAD (GPL-2.0-or-later notices in its files) |
 | `crates/isc-field` | The field tree: exact primitives, transforms, booleans, box trees. This is the CPU reference. |
 | `crates/isc-tape` | The tree as a tape of whole shapes and min, max and negation (M2) |
 | `crates/isc-wgsl` | The tree as straight-line WGSL |
@@ -144,9 +146,8 @@ cargo run --release -p isc-cli -- render tests/fixtures/bracket.csg -o bracket.p
 Copyright 2026 Derek Van Allen.
 
 ImpliSCAD is free software under the GNU Affero General Public License, version 3 only
-(`AGPL-3.0-only`); see [LICENSE](LICENSE). Using it in a closed-source product or service
-needs a separate commercial license from the copyright holder. Contributions are accepted
-under the [Contributor License Agreement](CLA.md).
+(`AGPL-3.0-only`); see [LICENSE](LICENSE). Contributions are accepted under the
+[Contributor License Agreement](CLA.md).
 
-ImpliSCAD is not affiliated with the OpenSCAD project. It reads OpenSCAD's output format and
-contains no OpenSCAD code; see "Porting from OpenSCAD" in the roadmap.
+ImpliSCAD is not affiliated with the OpenSCAD project. Code ported from OpenSCAD keeps its
+copyright notice and GPL-2.0-or-later grant; see "Porting from OpenSCAD" in the roadmap.

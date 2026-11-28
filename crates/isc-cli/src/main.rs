@@ -34,8 +34,9 @@ commands:
 options:
   --fn-polygon-max <n>     the largest explicit $fn read as a polygon (default 8; 0 reads every circle exactly)
 
-A .scad file is run through OpenSCAD (`openscad`, or the OPENSCAD environment variable)
-to its .csg tree first; ImpliSCAD v0 reads OpenSCAD's evaluated tree, not the language.";
+A .scad file is evaluated by ImpliSCAD's own OpenSCAD language; ISC_EVAL=openscad runs it
+through OpenSCAD instead (`openscad`, or the OPENSCAD environment variable) and reads the
+.csg tree OpenSCAD writes.";
 
 /// Flags that take no value.
 const SWITCHES: &[&str] = &["check", "kernel", "cpu"];
@@ -89,27 +90,39 @@ impl Args {
     }
 }
 
-/// The model's .csg text: read directly, or produced by OpenSCAD from a .scad file.
-fn csg_text(path: &Path) -> Result<String, String> {
+/// The model's evaluated tree: a .csg file read directly; a .scad file evaluated by
+/// ImpliSCAD's own OpenSCAD language (isc-scad), its echoes and warnings on stderr, or by
+/// OpenSCAD itself where ISC_EVAL=openscad (`openscad`, or the OPENSCAD environment
+/// variable).
+fn model_calls(path: &Path) -> Result<Vec<isc_csg::Call>, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if ext != "scad" {
-        return std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        return isc_csg::parse(&text).map_err(|e| format!("{}: {e}", path.display()));
     }
-    let exe = std::env::var("OPENSCAD").unwrap_or_else(|_| "openscad".into());
-    let tmp = std::env::temp_dir().join(format!("impliscad-{}.csg", std::process::id()));
-    let run = std::process::Command::new(&exe).arg("-o").arg(&tmp).arg(path).output().map_err(|e| format!("running {exe} to evaluate {}: {e} (install OpenSCAD, set OPENSCAD, or export the .csg yourself)", path.display()))?;
-    if !run.status.success() {
-        return Err(format!("{exe} failed on {}:\n{}", path.display(), String::from_utf8_lossy(&run.stderr)));
+    if std::env::var("ISC_EVAL").is_ok_and(|v| v == "openscad") {
+        let exe = std::env::var("OPENSCAD").unwrap_or_else(|_| "openscad".into());
+        let tmp = std::env::temp_dir().join(format!("impliscad-{}.csg", std::process::id()));
+        let run = std::process::Command::new(&exe).arg("-o").arg(&tmp).arg(path).output().map_err(|e| format!("running {exe} to evaluate {}: {e}", path.display()))?;
+        if !run.status.success() {
+            return Err(format!("{exe} failed on {}:\n{}", path.display(), String::from_utf8_lossy(&run.stderr)));
+        }
+        let text = std::fs::read_to_string(&tmp).map_err(|e| format!("{}: {e}", tmp.display()));
+        let _ = std::fs::remove_file(&tmp);
+        return isc_csg::parse(&text?).map_err(|e| format!("{}: {e}", path.display()));
     }
-    let text = std::fs::read_to_string(&tmp).map_err(|e| format!("{}: {e}", tmp.display()));
-    let _ = std::fs::remove_file(&tmp);
-    text
+    let src = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let out = isc_scad::evaluate(&src, path, &isc_scad::Loader::from_env(), &isc_scad::natives::OpenScad::default()).map_err(|e| format!("{}: {e}", path.display()))?;
+    for line in out.echoes.iter().chain(&out.warnings).chain(&out.errors) {
+        eprintln!("{line}");
+    }
+    Ok(out.nodes)
 }
 
 fn load(a: &Args) -> Result<Model, String> {
     let opts = Options { fn_polygon_max: a.flag("fn-polygon-max")?.unwrap_or(Options::default().fn_polygon_max) };
-    let text = csg_text(&a.input)?;
-    isc_field::read(&text, &opts).map_err(|e| format!("{}: {e}", a.input.display()))
+    let calls = model_calls(&a.input)?;
+    isc_field::lower(&calls, &opts).map_err(|e| format!("{}: {e}", a.input.display()))
 }
 
 fn run() -> Result<(), String> {
@@ -255,8 +268,8 @@ fn view(a: &Args) -> Result<(), String> {
         let opts = Options { fn_polygon_max: a.flag("fn-polygon-max")?.unwrap_or(Options::default().fn_polygon_max) };
         let input = a.input.clone();
         let loader: isc_view::window::Loader = std::sync::Arc::new(move || {
-            let text = csg_text(&input)?;
-            let m = isc_field::read(&text, &opts).map_err(|e| format!("{}: {e}", input.display()))?;
+            let calls = model_calls(&input)?;
+            let m = isc_field::lower(&calls, &opts).map_err(|e| format!("{}: {e}", input.display()))?;
             Ok((m.solid, m.notes))
         });
         return isc_view::window::run(a.input.clone(), loader, read);

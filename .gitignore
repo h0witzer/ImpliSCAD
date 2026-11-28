@@ -3,3 +3,4 @@
 *.stl
 *.png
 !docs/**/*.png
+/target-*

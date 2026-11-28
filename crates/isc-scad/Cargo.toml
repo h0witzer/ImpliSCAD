@@ -1,0 +1,9 @@
+[package]
+name = "isc-scad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The OpenSCAD language, parsed and evaluated into the CSG tree OpenSCAD's own evaluator writes"
+
+[dependencies]
+isc-csg = { workspace = true }
