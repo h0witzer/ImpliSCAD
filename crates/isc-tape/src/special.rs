@@ -18,7 +18,10 @@
 //! - *same as j*: equal to instruction j inside the window. `min(a, b)` is a where a's
 //!   bound lies wholly at or below b's (exactly a), and b where a is above (they differ only
 //!   where both are at or above w); max likewise. `extrude(d, s)` is s where d is below:
-//!   with d <= -w it is exactly s where s >= d, and where s < d both are below -w.
+//!   with d <= -w it is exactly s where s >= d, and where s < d both are below -w. A
+//!   partial revolve's `sector(a, b, side)` is a where its side's bound lies at or below
+//!   zero all through the region, b where above (it is monotone in a and b, and a side
+//!   settled beyond the window keeps its sign).
 //!
 //! **The backward pass** keeps what the root still reads, in the original order (so the
 //! last instruction is the root), operands renumbered. A region whose root settles is all
@@ -101,6 +104,18 @@ impl Tape {
                     // extrude(d, w) >= max(d, w).
                     (extrude(s.val[d], s.val[w]), s.lo[d].max(s.lo[w]), f64::INFINITY)
                 }
+                Op::Sector(a, b, w) => {
+                    let (a, b, w) = (a as usize, b as usize, w as usize);
+                    let v = if s.val[w] <= 0.0 { s.val[a] } else { s.val[b] };
+                    // Wholly in the wedge it is a, wholly outside b, else either.
+                    if s.hi[w] <= 0.0 {
+                        (v, s.lo[a], s.hi[a])
+                    } else if s.lo[w] > 0.0 {
+                        (v, s.lo[b], s.hi[b])
+                    } else {
+                        (v, s.lo[a].min(s.lo[b]), s.hi[a].max(s.hi[b]))
+                    }
+                }
             };
             if v.is_finite() && !matches!(op, Op::Const(_)) {
                 lo = lo.max(v - r);
@@ -145,6 +160,17 @@ impl Tape {
                             Fate::Live
                         }
                     }
+                    // The wedge's side settled to one sign all through the region: one
+                    // branch, everywhere.
+                    Op::Sector(a, b, w) => {
+                        if s.hi[w as usize] <= 0.0 || s.fate[w as usize] == Fate::Below {
+                            to(&s.fate, a)
+                        } else if s.lo[w as usize] > 0.0 || s.fate[w as usize] == Fate::Above {
+                            to(&s.fate, b)
+                        } else {
+                            Fate::Live
+                        }
+                    }
                     _ => Fate::Live,
                 }
             };
@@ -182,6 +208,12 @@ impl Tape {
                     let a = rep(&s.fate, a);
                     s.need[a] = true;
                 }
+                Op::Sector(a, b, w) => {
+                    for x in [a, b, w] {
+                        let x = rep(&s.fate, x);
+                        s.need[x] = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -218,6 +250,10 @@ impl Tape {
                     Op::Extrude(a, b)
                 }
                 Op::Neg(a) => Op::Neg(arg(a, &mut out)),
+                Op::Sector(a, b, w) => {
+                    let (a, b, w) = (arg(a, &mut out), arg(b, &mut out), arg(w, &mut out));
+                    Op::Sector(a, b, w)
+                }
                 other => other,
             };
             out.push(op);
@@ -238,7 +274,9 @@ impl Tape {
     /// surface, so some direction from p leads into material: the zero rule puts p inside,
     /// as its own notes say ("the surface itself belongs to the solid"). Edges, faces placed
     /// together, flush cuts (two shapes at zero), polygons, meshes and revolves (whose
-    /// interior may lie off the axis's side) go to the full rule.
+    /// interior may lie off the axis's side) go to the full rule. A partial revolve's choice
+    /// passes one operand through near p where its wedge's side is not zero; where the side
+    /// is zero, that shape reads zero too, and the point goes to the full rule.
     ///
     /// A union's box terms are not counted. A term is `max(operand, box)` and the box holds
     /// the operand. Where the operand reads zero too, every direction into the operand's
@@ -288,6 +326,13 @@ impl Tape {
                 Op::Max(a, b) => regs[a as usize].max(regs[b as usize]),
                 Op::Neg(a) => -regs[a as usize],
                 Op::Extrude(d, w) => extrude(regs[d as usize], regs[w as usize]),
+                Op::Sector(a, b, w) => {
+                    if regs[w as usize] <= 0.0 {
+                        regs[a as usize]
+                    } else {
+                        regs[b as usize]
+                    }
+                }
             };
             regs.push(v);
         }
@@ -316,8 +361,11 @@ mod tests {
     /// tape's value clamped to the window, to the bit, and settled regions are wholly on
     /// their side. Returns (regions, settled, instructions read summed over live regions).
     fn holds(src: &str) -> (usize, usize, usize) {
-        let s = isc_field::read(src, &isc_field::Options::default()).unwrap().solid;
-        let t = Tape::new(&s);
+        holds_with(&isc_field::read(src, &isc_field::Options::default()).unwrap().solid)
+    }
+
+    fn holds_with(s: &isc_field::Solid) -> (usize, usize, usize) {
+        let t = Tape::new(s);
         let bb = s.bounds().grow(s.bounds().size().len() * 0.05);
         let side = bb.size().max_comp();
         let results: Vec<(usize, usize, usize)> = (0..64u64)
@@ -425,6 +473,13 @@ mod tests {
             }
         }
         assert!(answered > 1000, "only {answered} face nodes answered");
+    }
+
+    /// Twisted, scaled and partial sweeps: their regions' tapes hold too, and some settle.
+    #[test]
+    fn sweeps() {
+        let (regions, settled, _) = holds_with(&isc_field::sweep::specimen_solid());
+        assert!(regions > 64 && settled > 0, "{regions} regions, {settled} settled");
     }
 
     #[test]

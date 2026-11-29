@@ -6,7 +6,12 @@
 //!   division by a positive number, so the maps and norms of a shape's ancestors compose
 //!   into one map and one divisor on the shape itself, and the tape above the shapes is
 //!   nothing but min, max and negation (and extrusion, which is positively homogeneous:
-//!   `extrude(d / n, w / n) = extrude(d, w) / n`).
+//!   `extrude(d / n, w / n) = extrude(d, w) / n`, and a partial revolve's choice by the
+//!   sign of its wedge's side, which division by n does not change).
+//! - **Twisted and scaled extrusions** lift their plane shapes through the pulled-back
+//!   point and scale each by the same positive factor at a point (`Lift::Twist`), which
+//!   min, max and negation commute with; **partial revolves** read their shape in the
+//!   meridian and in each cap's plane, and choose with `Op::Sector`.
 //! - **A shape is one instruction** with its parameters as data, as Pribadi's renderer
 //!   turns arithmetic into `OP_LINE` and `OP_ELLIPSE` and Turitzin's engine keeps edits:
 //!   the GPU reads shapes from a buffer instead of compiling code per model.
@@ -29,7 +34,8 @@ pub use special::{Scratch, Special};
 use std::sync::Arc;
 
 use isc_field::geom::{Aabb, Affine, Affine2, V2, V3};
-use isc_field::solid::{Polyhedron, Shape2, Solid, Union};
+use isc_field::solid::{Polyhedron, Shape2, Solid, TwistMap, Union};
+use isc_field::sweep::wedge_side;
 
 /// An instruction: its operands are earlier instructions' numbers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,6 +48,9 @@ pub enum Op {
     Neg(u32),
     /// A 2D distance extruded over a slab's height (`isc_field::solid::extrude`).
     Extrude(u32, u32),
+    /// A partial revolve's choice (`isc_field::sweep::Sector`): the first operand where the
+    /// third (the wedge's side) reads at or below zero, the second elsewhere.
+    Sector(u32, u32, u32),
 }
 
 /// A shape read in its own frame: `kind` at `map(p)`, divided by `div`.
@@ -62,8 +71,12 @@ pub enum Kind {
     /// About +z from z = 0 (radius r1) to z = h (r2).
     Frustum { h: f64, r1: f64, r2: f64 },
     Polyhedron(Arc<Polyhedron>),
-    /// An extrude's height: |z - h/2| - h/2.
+    /// An extrude's height: |z - h/2| - h/2 (with h = 0, |z|: a partial revolve's distance
+    /// across a cap's plane).
     Slab { h: f64 },
+    /// A partial revolve's wedge from `lo` counterclockwise to `hi` (`Sector::side`): at or
+    /// below zero in the closed wedge, 1-Lipschitz.
+    Wedge { lo: V2, hi: V2, reflex: bool },
     /// A 2D shape (a circle, a rectangle, a polygon, edges or an outline, as `Shape2`) at
     /// `map2(lift(p))`, divided by `div2` (and by the shape's `div`).
     Plane { lift: Lift, map2: Affine2, div2: f64, shape: Arc<Shape2> },
@@ -76,6 +89,11 @@ pub enum Lift {
     Xy,
     /// (the distance from the z axis, z): a revolve's.
     Rz,
+    /// A twisted or scaled extrusion's pulled-back point (`TwistMap::pull`); the shape's
+    /// value is multiplied by sigma and divided by the map's Lipschitz constant (0 where
+    /// sigma is). min, max and negation commute with that positive factor, which every
+    /// shape of one extrusion shares at a point, so the shapes give the extrusion's G.
+    Twist(TwistMap),
 }
 
 /// A model's tape. The last instruction is the model's value.
@@ -95,13 +113,19 @@ impl Shape {
             Kind::Frustum { h, r1, r2 } => Solid::Frustum { h: *h, r1: *r1, r2: *r2 }.sd(q),
             Kind::Polyhedron(m) => m.sd(q),
             Kind::Slab { h } => (q.z - h / 2.0).abs() - h / 2.0,
-            Kind::Plane { lift, map2, div2, shape } => {
-                let l = match lift {
-                    Lift::Xy => V2::new(q.x, q.y),
-                    Lift::Rz => V2::new(q.x.hypot(q.y), q.z),
-                };
-                shape.sd(map2.apply(l)) / div2
-            }
+            Kind::Wedge { lo, hi, reflex } => wedge_side(*lo, *hi, *reflex, q.x, q.y),
+            Kind::Plane { lift, map2, div2, shape } => match lift {
+                Lift::Xy => shape.sd(map2.apply(V2::new(q.x, q.y))) / div2,
+                Lift::Rz => shape.sd(map2.apply(V2::new(q.x.hypot(q.y), q.z))) / div2,
+                Lift::Twist(m) => {
+                    let (u, s) = m.pull(q);
+                    if s > 0.0 {
+                        shape.sd(map2.apply(u)) / div2 * s / m.lip
+                    } else {
+                        0.0
+                    }
+                }
+            },
         };
         v / self.div
     }
@@ -120,6 +144,7 @@ impl Shape {
             (Kind::Frustum { h, r1, r2 }, Kind::Frustum { h: h2, r1: s1, r2: s2 }) => h == h2 && r1 == s1 && r2 == s2,
             (Kind::Polyhedron(a), Kind::Polyhedron(b)) => a.points == b.points && a.tris == b.tris,
             (Kind::Slab { h: a }, Kind::Slab { h: b }) => a == b,
+            (Kind::Wedge { lo, hi, reflex }, Kind::Wedge { lo: l2, hi: h2, reflex: r2 }) => lo == l2 && hi == h2 && reflex == r2,
             (Kind::Plane { lift, map2, div2, shape }, Kind::Plane { lift: l2, map2: m2, div2: d2, shape: s2 }) => lift == l2 && map2 == m2 && div2 == d2 && same2(shape, s2),
             _ => false,
         }
@@ -137,7 +162,7 @@ impl Shape {
                 Aabb::new(V3::new(-r, -r, 0.0), V3::new(r, r, *h))
             }
             Kind::Polyhedron(m) => m.bounds,
-            Kind::Slab { .. } | Kind::Plane { .. } => return None,
+            Kind::Slab { .. } | Kind::Wedge { .. } | Kind::Plane { .. } => return None,
         };
         Some(self.map.inverse()?.bounds(local))
     }
@@ -256,6 +281,36 @@ impl Tape {
                 self.push(Op::Extrude(d, w))
             }
             Solid::Revolve(r) => self.plane(&r.field, Lift::Rz, map, div, IDENTITY2, 1.0),
+            Solid::Twist(t) => {
+                // extrude(G / L, max(slab, C's frustum)) (isc_field::sweep): the shapes,
+                // lifted through the pulled-back point, give G / L.
+                let m = t.map;
+                let g = self.plane(&t.shape, Lift::Twist(m), map, div, IDENTITY2, 1.0);
+                let w = self.shape(map, div, Kind::Slab { h: m.h });
+                let c = self.shape(map, div, Kind::Frustum { h: m.h, r1: m.r0, r2: m.r1 });
+                let wc = self.push(Op::Max(w, c));
+                self.push(Op::Extrude(g, wc))
+            }
+            Solid::Sector(s) => {
+                // The wedge picks max(d, -c_lo, -c_hi) or min(c_lo, c_hi) (isc_field::sweep).
+                // A cap's plane coordinates (x_e, z, y_e) come from a rotation, so its shape is
+                // an extrude's plane shape and |y_e| a slab of no height.
+                let d = self.plane(&s.shape, Lift::Rz, map, div, IDENTITY2, 1.0);
+                let mut cap = |u: V2| {
+                    let turn = Affine { m: [[u.x, u.y, 0.0], [0.0, 0.0, 1.0], [-u.y, u.x, 0.0]], t: V3::ZERO };
+                    let m2 = map.then(&turn);
+                    let dd = self.plane(&s.shape, Lift::Xy, m2, div, IDENTITY2, 1.0);
+                    let y = self.shape(m2, div, Kind::Slab { h: 0.0 });
+                    self.push(Op::Extrude(dd, y))
+                };
+                let (c0, c1) = (cap(s.lo), cap(s.hi));
+                let (n0, n1) = (self.push(Op::Neg(c0)), self.push(Op::Neg(c1)));
+                let a = self.push(Op::Max(d, n0));
+                let a = self.push(Op::Max(a, n1));
+                let b = self.push(Op::Min(c0, c1));
+                let w = self.shape(map, div, Kind::Wedge { lo: s.lo, hi: s.hi, reflex: s.reflex });
+                self.push(Op::Sector(a, b, w))
+            }
             Solid::Transform(t) => self.solid(&t.child, map.then(&t.to_child), div * t.norm),
             Solid::Union(u) => self.union3(u, map, div),
             Solid::Intersection(kids) => {
@@ -480,5 +535,19 @@ mod tests {
             let src = std::fs::read_to_string(&path).unwrap();
             agrees(&src, 100_000);
         }
+    }
+
+    #[test]
+    fn sweeps() {
+        agrees_with(&isc_field::sweep::specimen_solid(), "the sweep specimen", 200_000);
+        // Cut from a box, and cutting one, so they meet min, max and negation.
+        agrees(
+            "difference() {
+                cube(size = [12, 12, 6], center = true);
+                linear_extrude(height = 8, center = true, twist = 270, scale = 0.5) square(size = [6, 2], center = true);
+                multmatrix([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 1], [0, 0, 0, 1]]) rotate_extrude(angle = 225, start = 45) multmatrix([[1, 0, 0, 4], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) circle(r = 1.5);
+            }",
+            200_000,
+        );
     }
 }

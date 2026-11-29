@@ -6,11 +6,18 @@
 //! case it belongs to; the same run writes the .csg, whose normalized `text()` calls are
 //! what `text::layout_call` reads. Checked for each case:
 //!
-//! - every OpenSCAD vertex lies on one of our pieces (STL stores single precision, so a
-//!   vertex is allowed its own rounding on top of the 1e-6 * size the check asks for);
-//! - our bounds match the bounds of OpenSCAD's vertices, within how far a chord of the
-//!   sampled curve can fall inside it;
-//! - (reported) the share of our pieces' ends that OpenSCAD also has as vertices.
+//! - every OpenSCAD vertex lies within `PLACE * size` of one of our pieces, plus `SNAP *
+//!   size` where OpenSCAD aligns by a pixel-snapped box, plus the vertex's own
+//!   single-precision rounding (the STL);
+//! - our bounds match the bounds of OpenSCAD's vertices within the same allowance plus how
+//!   far a chord of the sampled curve can fall inside it.
+//!
+//! Our curves are the font's own, unrounded; OpenSCAD's are FreeType's and HarfBuzz's,
+//! rounded to a grid of `size * 1e-5` and, for most TrueType fonts, scaled by a whole
+//! number of pixels per em (about 6.4e-5 smaller). Measured over these cases the
+//! placement differs by at most 9.8e-5 * size (`PLACE` leaves a margin for longer strings,
+//! whose rounded advances add up); the box `valign` reads (or a vertical layout's
+//! `halign`) is snapped out to a whole pixel, `size * 6.4e-4`.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -24,11 +31,16 @@ fn openscad() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+/// The placement allowance, as a multiple of `size`.
+const PLACE: f64 = 1.5e-4;
+/// One pixel at OpenSCAD's request, as a multiple of `size`: the most an aligned box moves.
+const SNAP: f64 = 6.4e-4;
+
 /// `$fn` for every case: OpenSCAD then samples each curve in `FN / 8 + 1` chords.
 const FN: u32 = 80;
 const SEGMENTS: f64 = (FN / 8 + 1) as f64;
 
-/// The cases, as `text()` argument lists; `true` marks a case expected to match exactly.
+/// The cases, as `text()` argument lists; `true` marks a case asserted within the allowance.
 const CASES: &[(&str, bool)] = &[
     // Default font, kerning, words, digits, punctuation.
     (r#""AV""#, true),
@@ -253,7 +265,8 @@ fn text_matches_openscad() {
 
     let f32_err = |v: V2| (v.x.abs() + v.y.abs()) * f64::powi(2.0, -24);
     let (mut checked, mut passed, mut skipped) = (0, 0, 0);
-    let mut worst = (0.0f64, "");
+    // The worst vertex where alignment reads no box, and where it reads a snapped one.
+    let (mut worst, mut worst_snap) = ((0.0f64, ""), (0.0f64, ""));
     let mut failures = Vec::new();
     for (k, (args, exact)) in CASES.iter().enumerate() {
         // multmatrix { linear_extrude { text } }
@@ -262,6 +275,15 @@ fn text_matches_openscad() {
             c = &c.children[0];
         }
         let size = c.named("size").and_then(|v| v.as_num()).unwrap().abs();
+        let arg = |n: &str| match c.named(n) {
+            Some(isc_csg::Value::Str(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let vertical = matches!(arg("direction").as_str(), "ttb" | "btt");
+        let snaps = if vertical { matches!(arg("halign").as_str(), "left" | "right") } else { matches!(arg("valign").as_str(), "top" | "center" | "bottom") };
+        let allow = (PLACE + if snaps { SNAP } else { 0.0 }) * size;
+        // For reporting as a multiple of the size (a zero size draws nothing).
+        let per = if size > 0.0 { size } else { 1.0 };
         let laid = match text::layout_call(c) {
             Ok(l) => l,
             Err(e) if e.contains("not found") => {
@@ -290,8 +312,8 @@ fn text_matches_openscad() {
                     d = d.min(dist_piece(p, piece));
                 }
             }
-            case_worst = case_worst.max(d / size);
-            if d > 1e-6 * size + f32_err(p) {
+            case_worst = case_worst.max(d / per);
+            if d > allow + f32_err(p) {
                 over += 1;
             }
         }
@@ -306,19 +328,12 @@ fn text_matches_openscad() {
             }
         }
         let far = V2::new(theirs.max.x.abs().max(theirs.min.x.abs()), theirs.max.y.abs().max(theirs.min.y.abs()));
-        let bounds_tol = sag + 1e-6 * size + f32_err(far);
+        let bounds_tol = sag + allow + f32_err(far);
         let bounds_ok = (pts.is_empty() && pieces.is_empty()) || bounds_off <= bounds_tol;
-
-        // Our piece ends that OpenSCAD also has (overlapping glyphs and unions drop some).
-        let ends: Vec<V2> = pieces
-            .iter()
-            .map(|p| p.start())
-            .collect();
-        let matched = ends.iter().filter(|&&e| pts.iter().any(|&p| (p - e).len() <= 1e-6 * size + f32_err(p))).count();
 
         let ok = over == 0 && bounds_ok;
         println!(
-            "{} {args}: {} vertices, {} pieces, worst {:.2e} * size, {over} beyond, bounds off {:.2e} (allowed {:.2e}), ends matched {}/{}",
+            "{} {args}: {} vertices, {} pieces, worst {:.2e} * size (allowed {:.2e}), {over} beyond, bounds off {:.2e} * size (allowed {:.2e})",
             if ok {
                 "ok  "
             } else if *exact {
@@ -329,14 +344,14 @@ fn text_matches_openscad() {
             pts.len(),
             pieces.len(),
             case_worst,
-            bounds_off,
-            bounds_tol,
-            matched,
-            ends.len()
+            allow / per,
+            bounds_off / per,
+            bounds_tol / per
         );
         if *exact {
-            if case_worst > worst.0 {
-                worst = (case_worst, args);
+            let w = if snaps { &mut worst_snap } else { &mut worst };
+            if case_worst > w.0 {
+                *w = (case_worst, args);
             }
             if ok {
                 passed += 1;
@@ -345,7 +360,10 @@ fn text_matches_openscad() {
             }
         }
     }
-    println!("{checked} cases checked ({skipped} skipped for fonts not found), {passed} exact cases passed; worst vertex {:.3e} * size in {}", worst.0, worst.1);
+    println!(
+        "{checked} cases checked ({skipped} skipped for fonts not found), {passed} asserted cases passed; worst vertex {:.3e} * size in {} ({:.3e} * size in {} where alignment snaps)",
+        worst.0, worst.1, worst_snap.0, worst_snap.1
+    );
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "cases off: {failures:?}");
 }

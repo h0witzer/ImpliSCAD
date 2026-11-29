@@ -179,6 +179,56 @@ mod tests {
         assert!(c.max_error < c.scale * 1e-5, "max error {} at scale {}", c.max_error, c.scale);
     }
 
+    /// Twisted and scaled extrusions and partial revolves on the GPU against the CPU
+    /// reference: points through the model, and points on and just off the surfaces (on a
+    /// grid of each sweep's own box). Skips without a GPU.
+    #[test]
+    fn sweeps_match_reference() {
+        let s = isc_field::sweep::specimen_solid();
+        let k = match Kernel::new(&s) {
+            Ok(k) => k,
+            Err(e) if e.contains("no GPU") => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let c = check(&s, &k, 400_000).unwrap();
+        // Points near the surface: along lines through the model, stepped finely.
+        let mut pts = Vec::new();
+        let b = s.bounds();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for _ in 0..400 {
+            let a = b.min + V3::new(next() * b.size().x, next() * b.size().y, next() * b.size().z);
+            let e = b.min + V3::new(next() * b.size().x, next() * b.size().y, next() * b.size().z);
+            pts.extend((0..1000).map(|i| a + (e - a) * (i as f64 / 1000.0)));
+        }
+        let gpu = k.values(&pts).unwrap();
+        let resolve = c.scale * 1e-5;
+        let mut near_error = 0.0f64;
+        for (p, g) in pts.iter().zip(&gpu) {
+            let cpu = s.sd(*p);
+            let g = *g as f64;
+            near_error = near_error.max((g - cpu).abs());
+            if cpu.abs() > resolve {
+                assert_eq!(g < 0.0, cpu < 0.0, "the sign at {p:?}: GPU {g}, CPU {cpu}");
+            }
+        }
+        eprintln!(
+            "sweeps on {}: {} points through the model, worst |GPU - CPU| {:e} (scale {}), {} sign errors; {} points along lines, worst {:e}",
+            k.adapter, c.points, c.max_error, c.scale, c.sign_errors, pts.len(), near_error
+        );
+        assert_eq!(c.sign_errors, 0);
+        assert!(c.max_error < c.scale * 1e-5, "max error {} at scale {}", c.max_error, c.scale);
+        assert!(near_error < c.scale * 1e-5, "along lines: max error {near_error} at scale {}", c.scale);
+    }
+
     /// Outlines (segments, quadratic and cubic pieces, the nonzero rule) on the GPU against
     /// the CPU reference: points through the model, and points on and just off the curves.
     /// Skips without a GPU.

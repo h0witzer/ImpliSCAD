@@ -22,10 +22,16 @@ struct Shape {
     // A plane shape's 2D map: rows (m00, m01, t0) and (m10, m11, t1); p0.w its divisor.
     p0: vec4<f32>,
     p1: vec4<f32>,
-    // x kind, y lift (0 x y, 1 rho z), z first table entry, w table entries.
+    // x kind, y lift (0 x y, 1 rho z, 2 a twisted or scaled extrusion's pulled-back point),
+    // z first table entry, w table entries.
     k: vec4<u32>,
     // x the shape's divisor; an outline's ellipses in y, and z 1 for the even-odd rule.
     d: vec4<f32>,
+    // A twisted extrusion's lift: l0 (h, twist in radians, top scale x, y), l1 (its
+    // Lipschitz constant, C's radii at the bottom and the top). A wedge's directions lo
+    // (l0.xy) and hi (l0.zw), and a.x 1 for a reflex wedge.
+    l0: vec4<f32>,
+    l1: vec4<f32>,
 };
 
 @group(0) @binding(4) var<storage, read> shapes: array<Shape>;
@@ -213,10 +219,19 @@ fn shape_sd(k: u32, p: vec3<f32>) -> f32 {
         case 4u: {
             v = abs(q.z - 0.5 * s.a.x) - 0.5 * s.a.x;
         }
+        case 9u: {
+            v = isc_wedge_side(q.xy, s.l0, s.a.x > 0.5);
+        }
         default: {
             var l = q.xy;
+            // A twisted extrusion's factor sigma / L (0 at an apex): isc_tape::Lift::Twist.
+            var kf = 1.0;
             if (s.k.y == 1u) {
                 l = vec2<f32>(length(q.xy), q.z);
+            } else if (s.k.y == 2u) {
+                let u = isc_twist_pull(q, s.l0, s.l1.yz);
+                l = u.xy;
+                kf = u.z / s.l1.x;
             }
             let r = vec2<f32>(dot(s.p0.xy, l) + s.p0.z, dot(s.p1.xy, l) + s.p1.z);
             var d = 0.0;
@@ -229,7 +244,7 @@ fn shape_sd(k: u32, p: vec3<f32>) -> f32 {
             } else {
                 d = edges(r, s.k.z, s.k.w);
             }
-            v = d / s.p0.w;
+            v = select(d / s.p0.w * kf, 0.0, kf <= 0.0);
         }
     }
     return v / s.d.x;
@@ -257,8 +272,12 @@ fn field(first: u32, n: u32, p: vec3<f32>) -> f32 {
             case 4u: {
                 v = -reg[op.y];
             }
-            default: {
+            case 5u: {
                 v = extrude(reg[op.y], reg[op.z]);
+            }
+            default: {
+                // A partial revolve's choice: the wedge's side in w.
+                v = select(reg[op.z], reg[op.y], reg[op.w] <= 0.0);
             }
         }
         last = op.x >> 8u;

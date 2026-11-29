@@ -18,7 +18,7 @@ pub const REGS: u32 = 16;
 /// The shader shared by the bake and the caster: the shapes and the interpreter, with the
 /// outline functions it calls (`isc_wgsl::OUTLINE_WGSL`).
 pub fn field_wgsl() -> String {
-    format!("{}\n{}", isc_wgsl::OUTLINE_WGSL, include_str!("field.wgsl"))
+    format!("{}\n{}\n{}", isc_wgsl::OUTLINE_WGSL, isc_wgsl::SWEEP_WGSL, include_str!("field.wgsl"))
 }
 /// Bricks in one dispatch, at most.
 pub const BATCH: usize = 16384;
@@ -45,6 +45,8 @@ struct ShapeG {
     p1: [f32; 4],
     k: [u32; 4],
     d: [f32; 4],
+    l0: [f32; 4],
+    l1: [f32; 4],
 }
 
 #[repr(C)]
@@ -123,6 +125,8 @@ fn pack(tape: &Tape) -> (Vec<ShapeG>, Vec<[f32; 4]>) {
                 p1: [0.0, 1.0, 0.0, 0.0],
                 k: [0; 4],
                 d: [f(s.div), 0.0, 0.0, 0.0],
+                l0: [0.0; 4],
+                l1: [0.0; 4],
             };
             let mut table = |rows: Vec<[f32; 4]>, g: &mut ShapeG| {
                 g.k[2] = tables.len() as u32;
@@ -150,8 +154,21 @@ fn pack(tape: &Tape) -> (Vec<ShapeG>, Vec<[f32; 4]>) {
                     g.k[0] = 4;
                     g.a[0] = f(*h);
                 }
+                Kind::Wedge { lo, hi, reflex } => {
+                    g.k[0] = 9;
+                    g.l0 = [f(lo.x), f(lo.y), f(hi.x), f(hi.y)];
+                    g.a[0] = *reflex as u32 as f32;
+                }
                 Kind::Plane { lift, map2, div2, shape } => {
-                    g.k[1] = (*lift == Lift::Rz) as u32;
+                    g.k[1] = match lift {
+                        Lift::Xy => 0,
+                        Lift::Rz => 1,
+                        Lift::Twist(m) => {
+                            g.l0 = [f(m.h), f(m.turn), f(m.scale.x), f(m.scale.y)];
+                            g.l1 = [f(m.lip), f(m.r0), f(m.r1), 0.0];
+                            2
+                        }
+                    };
                     g.p0 = [f(map2.m[0][0]), f(map2.m[0][1]), f(map2.t.x), f(*div2)];
                     g.p1 = [f(map2.m[1][0]), f(map2.m[1][1]), f(map2.t.y), 0.0];
                     match &**shape {
@@ -203,11 +220,12 @@ pub fn pack_tape(ops: &[Op]) -> Option<Vec<[u32; 4]>> {
     if ops.len() > MAX_OPS {
         return None;
     }
-    let args = |op: &Op| -> [Option<u32>; 2] {
+    let args = |op: &Op| -> [Option<u32>; 3] {
         match *op {
-            Op::Min(a, b) | Op::Max(a, b) | Op::Extrude(a, b) => [Some(a), Some(b)],
-            Op::Neg(a) => [Some(a), None],
-            Op::Const(_) | Op::Shape(_) => [None, None],
+            Op::Min(a, b) | Op::Max(a, b) | Op::Extrude(a, b) => [Some(a), Some(b), None],
+            Op::Sector(a, b, w) => [Some(a), Some(b), Some(w)],
+            Op::Neg(a) => [Some(a), None, None],
+            Op::Const(_) | Op::Shape(_) => [None, None, None],
         }
     };
     let mut last = vec![usize::MAX; ops.len()];
@@ -221,7 +239,7 @@ pub fn pack_tape(ops: &[Op]) -> Option<Vec<[u32; 4]>> {
     for (i, op) in ops.iter().enumerate() {
         let a = args(op);
         let r = |x: Option<u32>| x.map_or(0, |x| reg[x as usize]);
-        let (ra, rb) = (r(a[0]), r(a[1]));
+        let (ra, rb, rw) = (r(a[0]), r(a[1]), r(a[2]));
         // Operands read here for the last time give their registers back first.
         for x in a.into_iter().flatten() {
             let x = x as usize;
@@ -247,6 +265,8 @@ pub fn pack_tape(ops: &[Op]) -> Option<Vec<[u32; 4]>> {
             Op::Max(..) => [3 | (dst << 8), ra, rb, 0],
             Op::Neg(_) => [4 | (dst << 8), ra, 0, 0],
             Op::Extrude(..) => [5 | (dst << 8), ra, rb, 0],
+            // The wedge's side's register in the constant's word.
+            Op::Sector(..) => [6 | (dst << 8), ra, rb, rw],
         });
     }
     Some(out)
@@ -468,7 +488,14 @@ mod tests {
                 2 => reg[w[1] as usize].min(reg[w[2] as usize]),
                 3 => reg[w[1] as usize].max(reg[w[2] as usize]),
                 4 => -reg[w[1] as usize],
-                _ => isc_field::solid::extrude(reg[w[1] as usize], reg[w[2] as usize]),
+                5 => isc_field::solid::extrude(reg[w[1] as usize], reg[w[2] as usize]),
+                _ => {
+                    if reg[w[3] as usize] <= 0.0 {
+                        reg[w[1] as usize]
+                    } else {
+                        reg[w[2] as usize]
+                    }
+                }
             };
             reg[dst] = v;
             last = dst;
@@ -478,8 +505,8 @@ mod tests {
 
     #[test]
     fn packed_tapes_read_as_the_tape() {
-        for src in [include_str!("../../../tests/fixtures/bracket.csg"), include_str!("../../../tests/fixtures/holes-1000.csg")] {
-            let s = isc_field::read(src, &Default::default()).unwrap().solid;
+        let models = [include_str!("../../../tests/fixtures/bracket.csg"), include_str!("../../../tests/fixtures/holes-1000.csg")].map(|src| isc_field::read(src, &Default::default()).unwrap().solid);
+        for s in models.into_iter().chain([isc_field::sweep::specimen_solid()]) {
             let t = Tape::new(&s);
             let b = s.bounds();
             let mut sc = Scratch::default();

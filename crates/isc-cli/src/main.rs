@@ -194,7 +194,7 @@ fn run() -> Result<(), String> {
             let t0 = std::time::Instant::now();
             let tape = isc_tape::Tape::new(s);
             let build = t0.elapsed().as_secs_f64();
-            let mut ops = [0usize; 6];
+            let mut ops = [0usize; 7];
             for op in &tape.ops {
                 ops[match op {
                     isc_tape::Op::Const(_) => 0,
@@ -203,16 +203,18 @@ fn run() -> Result<(), String> {
                     isc_tape::Op::Max(..) => 3,
                     isc_tape::Op::Neg(_) => 4,
                     isc_tape::Op::Extrude(..) => 5,
+                    isc_tape::Op::Sector(..) => 6,
                 }] += 1;
             }
             println!(
-                "{} instructions ({} shapes, {} min, {} max, {} neg, {} extrude, {} constants), built in {:.2} ms",
+                "{} instructions ({} shapes, {} min, {} max, {} neg, {} extrude, {} sector, {} constants), built in {:.2} ms",
                 tape.ops.len(),
                 ops[1],
                 ops[2],
                 ops[3],
                 ops[4],
                 ops[5],
+                ops[6],
                 ops[0],
                 build * 1e3
             );

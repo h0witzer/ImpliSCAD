@@ -3,8 +3,9 @@
 //! Every node's field is 1-Lipschitz, negative inside, and never larger in magnitude than
 //! the distance to the node's boundary (a *bound*). Where a node is marked exact
 //! (`exact()`), its field *is* the signed distance. Primitives are exact; a rigid or
-//! uniformly scaled transform keeps exactness; booleans of two or more operands and
-//! non-uniform transforms give bounds. The sign is exact wherever the value is not zero.
+//! uniformly scaled transform keeps exactness; booleans of two or more operands,
+//! non-uniform transforms and twisted or scaled extrusions give bounds (a partial revolve is
+//! exact with its shape: sweep.rs). The sign is exact wherever the value is not zero.
 //! Where it is exactly zero the value cannot tell surface from a face two operands share
 //! (a crack between parts placed face to face reads zero with material on both sides; a
 //! skin left by a flush cut reads zero with air on both sides), so anything that asks
@@ -34,6 +35,12 @@ pub enum Solid {
     Extrude { shape: Box<Shape2>, h: f64 },
     /// A 2D shape in the (rho, z) half plane, revolved about z.
     Revolve(Box<Revolve>),
+    /// A 2D shape in xy extruded from z = 0 to z = h while it turns and scales
+    /// (`linear_extrude` with a twist or a scale; sweep.rs): a bound.
+    Twist(Box<Twist>),
+    /// A 2D shape in the (rho, z) half plane revolved through less than a full turn
+    /// (sweep.rs): exact where the shape's field is.
+    Sector(Box<Sector>),
     /// A closed triangle mesh, exact as given.
     Polyhedron(Box<Polyhedron>),
     /// The child seen through an affine map.
@@ -240,6 +247,7 @@ pub struct Revolve {
 }
 
 pub use crate::mesh3::Polyhedron;
+pub use crate::sweep::{Sector, Twist, TwistMap};
 
 // ---- 2D -------------------------------------------------------------------------------
 
@@ -365,7 +373,7 @@ fn cap2(s: &Shape2, p: V2, cap: f64) -> f64 {
 
 /// The exact distance of a frustum about +z from z = -hh (radius r1) to z = hh (r2)
 /// (Quilez's capped cone).
-fn frustum_centered(p: V3, hh: f64, r1: f64, r2: f64) -> f64 {
+pub(crate) fn frustum_centered(p: V3, hh: f64, r1: f64, r2: f64) -> f64 {
     let q = V2::new(p.x.hypot(p.y), p.z);
     let k1 = V2::new(r2, hh);
     let k2 = V2::new(r2 - r1, 2.0 * hh);
@@ -394,6 +402,8 @@ impl Solid {
             Solid::Frustum { h, r1, r2 } => frustum_centered(V3::new(p.x, p.y, p.z - h / 2.0), h / 2.0, *r1, *r2),
             Solid::Extrude { shape, h } => extrude(shape.sd(V2::new(p.x, p.y)), (p.z - h / 2.0).abs() - h / 2.0),
             Solid::Revolve(r) => r.field.sd(V2::new(p.x.hypot(p.y), p.z)),
+            Solid::Twist(t) => t.sd(p),
+            Solid::Sector(s) => s.sd(p),
             Solid::Polyhedron(m) => m.sd(p),
             Solid::Transform(t) => t.child.sd(t.to_child.apply(p)) / t.norm,
             Solid::Union(u) => union3(u, p, f64::INFINITY),
@@ -424,6 +434,8 @@ impl Solid {
                 let rho = b.max.x.abs().max(b.min.x.abs());
                 Aabb::new(V3::new(-rho, -rho, b.min.y), V3::new(rho, rho, b.max.y))
             }
+            Solid::Twist(t) => t.bounds(),
+            Solid::Sector(s) => s.bounds(),
             Solid::Polyhedron(m) => m.bounds,
             Solid::Transform(t) => t.to_parent.bounds(t.child.bounds()),
             Solid::Union(u) => u.boxes.iter().fold(Aabb::EMPTY, |a, &b| a.union(b)),
@@ -441,6 +453,10 @@ impl Solid {
             Solid::Empty | Solid::Sphere { .. } | Solid::Cuboid { .. } | Solid::Frustum { .. } | Solid::Polyhedron(_) => true,
             Solid::Extrude { shape, .. } => shape.exact(),
             Solid::Revolve(r) => r.exact,
+            // A twisted or scaled extrusion's field is divided by its Lipschitz constant
+            // (sweep.rs): a bound. A partial revolve is exact with its shape.
+            Solid::Twist(_) => false,
+            Solid::Sector(s) => s.shape.exact(),
             Solid::Transform(t) => t.to_parent.is_similarity() && t.child.exact(),
             Solid::Union(_) | Solid::Intersection(_) | Solid::Difference(_) => false,
         }
@@ -451,6 +467,8 @@ impl Solid {
         1 + match self {
             Solid::Extrude { shape, .. } => shape.nodes(),
             Solid::Revolve(r) => r.field.nodes(),
+            Solid::Twist(t) => t.shape.nodes(),
+            Solid::Sector(s) => s.shape.nodes(),
             Solid::Transform(t) => t.child.nodes(),
             Solid::Union(u) => u.kids.iter().map(Solid::nodes).sum(),
             Solid::Intersection(k) => k.iter().map(Solid::nodes).sum(),

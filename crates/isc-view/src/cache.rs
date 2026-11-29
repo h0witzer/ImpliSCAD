@@ -656,6 +656,13 @@ mod tests {
         gpu_bricks_match(isc_field::outline::specimen_solid(), &[-1, 0]);
     }
 
+    /// The same for twisted and scaled extrusions and partial revolves (their lifts, the
+    /// wedge's side and the sector choice).
+    #[test]
+    fn gpu_sweep_bricks_are_the_cpu_bricks() {
+        gpu_bricks_match(isc_field::sweep::specimen_solid(), &[-2, -1]);
+    }
+
     fn gpu_bricks_match(s: isc_field::Solid, levels: &[i32]) {
         let gpu = Cache::new(Model::new(s.clone(), crate::source::Read::Gpu));
         if gpu.src.gpu_bake().is_none() {

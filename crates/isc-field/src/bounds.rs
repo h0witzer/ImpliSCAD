@@ -68,6 +68,10 @@ pub fn support(s: &Solid, d: V3) -> (f64, bool) {
             // angle: the shape's support along (|d_xy|, d_z).
             support2(&r.shape, V2::new(d.x.hypot(d.y), d.z))
         }
+        // Exact without a twist, an upper bound with one (sweep.rs).
+        Solid::Twist(t) => t.support(d),
+        // Exact: the shape's support along the best reach in the wedge (sweep.rs).
+        Solid::Sector(s) => s.support(d),
         Solid::Polyhedron(m) => (m.tris.iter().flatten().map(|&i| m.points[i as usize].dot(d)).fold(f64::NEG_INFINITY, f64::max), true),
         Solid::Transform(t) => {
             let m = t.to_parent.m;

@@ -461,22 +461,38 @@ precision on the full model, exact zeros by the zero rule (M0).
 - **`offset()`** in 2D: exact for single primitives and polygons (the polygon's offset is
   the field's level set, with `delta` and `chamfer` as rules), and the same open problem for
   boolean results.
-- **Twisted and tapered `linear_extrude`**, each with its own Lipschitz bound.
-- **Partial `rotate_extrude`**, intersected with an exact wedge.
+- **Twisted and tapered `linear_extrude`**, each with its own Lipschitz bound. *Done,
+  2026-11-28* (`Solid::Twist`, sweep.rs): the continuous twisted and scaled sweep, never
+  OpenSCAD's `slices` stack, as a proven bound with exact sign and surface (derivation in
+  sweep.rs; GPU within 5e-6 of the CPU). OpenSCAD's semantics are matched (twist turns
+  clockwise, scale after twist, `center`, `v`, which the old lowering ignored). A top scale
+  with one zero component is refused. example020's spring shows what continuity reveals:
+  its round wire exists only because `$fn` makes each slice turn exactly one of its 16
+  straight-chorded segments, so the continuous twist of what the file draws is grooved. A
+  native helix sweep would give the round wire neither OpenSCAD nor the file can express.
+- **Partial `rotate_extrude`**, intersected with an exact wedge. *Done, 2026-11-28*
+  (`Solid::Sector`): exact, not intersected, the end caps included, for sweeps past 180°
+  and negative angles; OpenSCAD's angle and `start` conventions matched.
 - **`text()`**, glyph outlines as exact 2D fields of their quadratic and cubic pieces.
   *Done, 2026-11-28:* `Shape2::Outline` (outline.rs) carries segments, quadratic and cubic
   Beziers, circular and elliptical arcs under the nonzero or even-odd rule, exact on the CPU
   (nearest points by monotone root isolation; 1.5e-14 against brute force) and on the GPU
   (2.7e-5 against the CPU, no sign errors), through every layer. text.rs lays a string out
-  as OpenSCAD does (fonts found as OpenSCAD finds them, shaped by rustybuzz, its scale and
-  rounding reproduced): 66 of 66 oracle cases put every OpenSCAD vertex on the exact curves.
+  by OpenSCAD's rules (fonts found as OpenSCAD finds them, shaped by rustybuzz, its size,
+  alignment and direction) but with the font's own curves, unrounded: OpenSCAD's FreeType
+  grid and pixel snapping are not reproduced (Derek, 2026-11-28). In 66 of 66 oracle cases
+  every OpenSCAD vertex lies within 9.75e-5 of the size of the exact curves, 4.7e-4 where
+  OpenSCAD's alignment snaps to a pixel.
   Not matched: fonts whose own hinting moves points (Tahoma), and OpenSCAD substituting
   another font for an unknown one (an error here). Two thresholds want Derek's review under
   decision 5: an arc end within about 2e-13 of the next piece's start is joined to it, and an
   angle within 4 ulps of a quarter turn is read as one.
 - **`import()`** *(DXF, STL, OFF and OBJ done, 2026-11-28: the DXF reader is crates/isc-dxf,
   arcs and ellipses exact, even-odd fill; 52 DXF cases and 36 of 44 mesh files match the
-  oracle, the other 8 failing in both; `dxf_dim()` and `dxf_cross()` match 60 of 60)*: STL, OBJ and 3MF as polyhedra with a box tree over their triangles, and
+  oracle, the other 8 failing in both; `dxf_dim()` and `dxf_cross()` match 60 of 60. DXF
+  points are snapped to OpenSCAD's 1/1024 grid, which also decides which ends join into
+  loops: kept deliberately, so loops match OpenSCAD's on any file, however sloppy the
+  writer (Derek, 2026-11-28))*: STL, OBJ and 3MF as polyhedra with a box tree over their triangles, and
   STEP through ImplicitCAM's exact evaluator (`solid3::Exact`). No other implicit tool can
   import STEP exactly.
 - **The viewer**: M1's remaining items and M2.

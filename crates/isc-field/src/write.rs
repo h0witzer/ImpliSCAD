@@ -58,6 +58,13 @@ pub fn solid(s: &Solid) -> Result<Call, String> {
         Solid::Frustum { h, r1, r2 } => call("cylinder", vec![("h", n(*h)), ("r1", n(*r1)), ("r2", n(*r2)), ("center", Value::Bool(false))], vec![]),
         Solid::Extrude { shape: s2, h } => call("linear_extrude", vec![("height", n(*h)), ("center", Value::Bool(false))], vec![shape(s2)?]),
         Solid::Revolve(r) => call("rotate_extrude", vec![("angle", n(360.0))], vec![shape(&r.shape)?]),
+        // The numbers as read, so the field reads back bit for bit (sweep.rs derives the rest).
+        Solid::Twist(t) => call(
+            "linear_extrude",
+            vec![("height", n(t.h)), ("center", Value::Bool(false)), ("twist", n(t.twist)), ("scale", nums(&[t.scale.x, t.scale.y]))],
+            vec![shape(&t.shape)?],
+        ),
+        Solid::Sector(s) => call("rotate_extrude", vec![("angle", n(s.angle)), ("start", n(s.start))], vec![shape(&s.shape)?]),
         Solid::Polyhedron(m) => call(
             "polyhedron",
             vec![

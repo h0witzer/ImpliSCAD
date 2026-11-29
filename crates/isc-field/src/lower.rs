@@ -7,7 +7,7 @@
 use isc_csg::{Call, Value};
 
 use crate::geom::{Aabb2, Affine, Affine2, V2, V3};
-use crate::solid::{Edges, Polygon, Polyhedron, Revolve, Shape2, Solid, Transform, Union};
+use crate::solid::{Edges, Polygon, Polyhedron, Revolve, Sector, Shape2, Solid, Transform, Twist, Union};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -381,17 +381,35 @@ impl Cx<'_> {
                 })
             }
             "linear_extrude" => {
+                // OpenSCAD's rules (LinearExtrudeNode.cc): the extrusion runs along v
+                // (normalized when a height is given) times the height, and a z extent at or
+                // below 0 makes nothing; scale components below 0 read as 0. Without a twist
+                // or a scale it is a prism (exact); with them, sweep.rs's bound.
                 let h = num(c, "height", 0, Some(100.0))?;
+                let v = match c.named("v") {
+                    None | Some(Value::Undef) => None,
+                    Some(v) => Some(v.as_nums().filter(|n| n.len() == 3).map(|n| V3::new(n[0], n[1], n[2])).ok_or_else(|| err(c, format!("v = {v}")))?),
+                };
+                let hv = match v {
+                    None => V3::new(0.0, 0.0, h),
+                    Some(v) if matches!(c.arg("height", 0), Some(Value::Num(_))) => {
+                        let n = v.len();
+                        let u = if n > 0.0 { V3::new(v.x / n, v.y / n, v.z / n) } else { v };
+                        u * h
+                    }
+                    Some(v) => v,
+                };
                 let twist = num(c, "twist", usize::MAX, Some(0.0))?;
                 let scale = match c.named("scale") {
                     None | Some(Value::Undef) => V2::new(1.0, 1.0),
                     Some(Value::Num(s)) => V2::new(*s, *s),
                     Some(v) => v.as_nums().filter(|n| n.len() == 2).map(|n| V2::new(n[0], n[1])).ok_or_else(|| err(c, format!("scale = {v}")))?,
                 };
-                if twist != 0.0 || scale != V2::new(1.0, 1.0) {
-                    return Err(err(c, "twist and scale are planned for v1 (a tapered or twisted extrusion is not 1-Lipschitz as written; it needs its own bound)"));
+                if !(scale.x.is_finite() && scale.y.is_finite()) {
+                    return Err(err(c, format!("scale = [{}, {}] is not finite", scale.x, scale.y)));
                 }
-                if h <= 0.0 {
+                let scale = V2::new(scale.x.max(0.0), scale.y.max(0.0));
+                if hv.z <= 0.0 {
                     return Ok(Lowered::Empty);
                 }
                 let shape = match self.group(&c.children, Some(c))? {
@@ -399,20 +417,40 @@ impl Cx<'_> {
                     Lowered::S2(s) => s,
                     Lowered::S3(_) => return Err(err(c, "children are 3D; linear_extrude takes 2D children")),
                 };
-                let s = Solid::Extrude { shape: Box::new(shape), h };
-                Ok(Lowered::S3(if flag(c, "center", false) { translate3(s, V3::new(0.0, 0.0, -h / 2.0)) } else { s }))
+                let hz = hv.z;
+                let s = if twist == 0.0 && scale == V2::new(1.0, 1.0) {
+                    Solid::Extrude { shape: Box::new(shape), h: hz }
+                } else {
+                    Solid::Twist(Box::new(Twist::new(shape, hz, twist, scale).map_err(|m| err(c, m))?))
+                };
+                let center = flag(c, "center", false);
+                if hv.x == 0.0 && hv.y == 0.0 {
+                    return Ok(Lowered::S3(if center { translate3(s, V3::new(0.0, 0.0, -hz / 2.0)) } else { s }));
+                }
+                // Along a slanted v, the slice at height z moves by z (vx, vy) / vz: a shear
+                // of the upright solid (a bound, as any non-similar map).
+                let shear = Affine { m: [[1.0, 0.0, hv.x / hz], [0.0, 1.0, hv.y / hz], [0.0, 0.0, 1.0]], t: if center { hv * -0.5 } else { V3::ZERO } };
+                Ok(Lowered::S3(transform3(s, shear).expect("a shear is invertible")))
             }
             "rotate_extrude" => {
-                let angle = num(c, "angle", usize::MAX, Some(360.0))?;
-                if angle.abs() < 360.0 {
-                    return Err(err(c, format!("angle = {angle}: partial revolves are planned for v1")));
+                // OpenSCAD's rules (RotateExtrudeNode.cc): with an angle the sweep starts at
+                // 0, without one it is a full turn from 180, and `start` overrides either; an
+                // angle at or below -360 or above 360 is a full turn, and 0 makes nothing.
+                let has_angle = matches!(c.named("angle"), Some(Value::Num(_)));
+                let mut angle = num(c, "angle", usize::MAX, Some(360.0))?;
+                if angle <= -360.0 || angle > 360.0 {
+                    angle = 360.0;
+                }
+                let start = num(c, "start", usize::MAX, Some(if has_angle { 0.0 } else { 180.0 }))?;
+                if angle == 0.0 {
+                    return Ok(Lowered::Empty);
                 }
                 let shape = match self.group(&c.children, Some(c))? {
                     Lowered::Empty => return Ok(Lowered::Empty),
                     Lowered::S2(s) => s,
                     Lowered::S3(_) => return Err(err(c, "children are 3D; rotate_extrude takes 2D children")),
                 };
-                Ok(Lowered::S3(revolve(shape).map_err(|m| err(c, m))?))
+                Ok(Lowered::S3(if angle == 360.0 { revolve(shape) } else { sector(shape, start, angle) }.map_err(|m| err(c, m))?))
             }
             "resize" => {
                 let newsize = match c.arg("newsize", 0) {
@@ -703,6 +741,21 @@ fn revolve(shape: Shape2) -> Result<Solid, String> {
         (_, touches) => (shape.clone(), shape.exact() && !touches),
     };
     Ok(Solid::Revolve(Box::new(Revolve { shape, field, exact })))
+}
+
+/// A partial revolve (sweep.rs), its shape on the positive side. OpenSCAD puts a point
+/// (x, z) at (x cos a, x sin a, z), so a shape on the negative side lands half a turn on: it
+/// is mirrored and its start moved by 180 degrees.
+fn sector(shape: Shape2, start: f64, angle: f64) -> Result<Solid, String> {
+    let b = shape.bounds();
+    let (shape, start) = if b.max.x <= 0.0 {
+        (transform2(shape, Affine2 { m: [[-1.0, 0.0], [0.0, 1.0]], t: V2::new(0.0, 0.0) }).unwrap(), start + 180.0)
+    } else if b.min.x < 0.0 {
+        return Err("the 2D shape crosses the axis (x < 0 and x > 0); OpenSCAD refuses that too".into());
+    } else {
+        (shape, start)
+    };
+    Ok(Solid::Sector(Box::new(Sector::new(shape, start, angle))))
 }
 
 /// A polygon or rectangle under any affine maps, as one polygon (exact: an affine map

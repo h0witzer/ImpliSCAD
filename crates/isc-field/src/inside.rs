@@ -99,6 +99,8 @@ impl Solid {
                 // On the axis the radial part has no direction; only the axial part is kept.
                 l.lift(|g| if rho > 0.0 { V3::new(g.x * p.x / rho, g.x * p.y / rho, g.y) } else { V3::new(0.0, 0.0, g.y) })
             }
+            Solid::Twist(t) => twist_local(t, p),
+            Solid::Sector(s) => sector_local(s, p),
             Solid::Polyhedron(m) => {
                 let (_, t, f) = m.nearest_feature(p);
                 // A face is a plane; an edge or vertex is read by its pseudo-normal, a plane
@@ -177,6 +179,89 @@ impl Solid {
         }
         (v, !self.local(p).n.is_empty())
     }
+}
+
+/// A twisted or scaled extrusion's surface at a point on it: the side wall, where the shape
+/// reads zero at the pulled-back point u = R(c) D^-1 q, and the caps, as the max of both.
+/// A 2D normal g at u carries to the 3D normal of d(u(q, z)): (D^-1 R(-c) g, g . du/dz),
+/// with du/dz = c' J u + R(c) w', w = D^-1 q (sweep.rs). At an apex (both scales 0 at the
+/// top) only the cap's direction is kept, as at a cone's apex.
+fn twist_local(t: &crate::solid::Twist, p: V3) -> Local {
+    let m = &t.map;
+    let (h, hh) = (m.h, m.h / 2.0);
+    let wz = (p.z - hh).abs() - hh;
+    let cap = || Local::surface(V3::new(0.0, 0.0, sgn(p.z - hh)));
+    let tt = p.z.clamp(0.0, h) / h;
+    let (sx, sy) = (1.0 + (m.scale.x - 1.0) * tt, 1.0 + (m.scale.y - 1.0) * tt);
+    if sx.min(sy) <= 0.0 {
+        return Local::surface(V3::new(0.0, 0.0, 1.0));
+    }
+    let w = V2::new(p.x / sx, p.y / sy);
+    let (sn, cs) = (m.turn * tt).sin_cos();
+    let u = V2::new(cs * w.x - sn * w.y, sn * w.x + cs * w.y);
+    let dw = V2::new(-w.x * (m.scale.x - 1.0) / h / sx, -w.y * (m.scale.y - 1.0) / h / sy);
+    let du = V2::new(-u.y * m.turn / h + cs * dw.x - sn * dw.y, u.x * m.turn / h + sn * dw.x + cs * dw.y);
+    let side = || {
+        t.shape.local(u).lift(|g| {
+            let rg = V2::new(cs * g.x + sn * g.y, -sn * g.x + cs * g.y);
+            V3::new(rg.x / sx, rg.y / sy, g.x * du.x + g.y * du.y)
+        })
+    };
+    lmax(vec![(t.shape.sd(u), &side), (wz, &cap)])
+}
+
+/// A partial revolve's surface at a point on it: the revolved shape (as for a full revolve,
+/// except on the axis, below) intersected with the wedge, whose surface is a cap's plane, or
+/// on the axis both caps' (their max for a wedge up to a half turn, their min past one).
+///
+/// On the axis a direction d enters the revolved shape where (|d_xy|, d_z) enters the shape
+/// at (0, z): a normal (g_rho, g_z) asks g_rho |d_xy| + g_z d_z < 0. A piece on the axis
+/// (g_z = 0) is entered by every direction off the axis when g_rho < 0, so it drops out, and
+/// by none when g_rho > 0; any other normal keeps its axial part, as for a full revolve.
+fn sector_local(s: &crate::solid::Sector, p: V3) -> Local {
+    use crate::zero::Cone;
+    let rho = p.x.hypot(p.y);
+    let q = V2::new(rho, p.z);
+    let revolved = || {
+        let l = s.shape.local(q);
+        if rho > 0.0 {
+            return l.lift(|g| V3::new(g.x * p.x / rho, g.x * p.y / rho, g.y));
+        }
+        let axis = |c: &Cone| {
+            Cone(
+                c.0.iter()
+                    .filter_map(|conj| {
+                        let mut out = Vec::new();
+                        for g in conj {
+                            if g.y != 0.0 {
+                                out.push(V3::new(0.0, 0.0, g.y));
+                            } else if g.x >= 0.0 {
+                                return None;
+                            }
+                        }
+                        Some(out)
+                    })
+                    .collect(),
+            )
+        };
+        Local { n: axis(&l.n), p: axis(&l.p) }
+    };
+    // Outward normals of the caps: the wedge runs counterclockwise from lo to hi.
+    let h_lo = || Local::surface(V3::new(s.lo.y, -s.lo.x, 0.0));
+    let h_hi = || Local::surface(V3::new(-s.hi.y, s.hi.x, 0.0));
+    let on = |u: V2| p.x * u.y == p.y * u.x && p.x * u.x + p.y * u.y >= 0.0;
+    let (wv, wedge): (f64, Box<dyn Fn() -> Local + '_>) = if rho == 0.0 {
+        let reflex = s.reflex;
+        (0.0, Box::new(move || if reflex { lmin(vec![(0.0, &h_lo), (0.0, &h_hi)]) } else { lmax(vec![(0.0, &h_lo), (0.0, &h_hi)]) }))
+    } else if on(s.lo) {
+        (0.0, Box::new(h_lo))
+    } else if on(s.hi) {
+        (0.0, Box::new(h_hi))
+    } else {
+        let v = s.side(p.x, p.y);
+        (v, Box::new(move || Local::of_value(v)))
+    };
+    lmax(vec![(s.shape.sd(q), &revolved), (wv, wedge.as_ref())])
 }
 
 /// A frustum's surface at a point on it (centered: z from -hh, radius r1, to hh, r2):

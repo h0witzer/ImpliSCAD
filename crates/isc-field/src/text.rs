@@ -1,32 +1,30 @@
 //! `text()`: a string laid out into one glyph outline, in OpenSCAD's coordinates.
 //!
-//! The glyphs are the font's own curves: TrueType quadratics become `Piece::Quad`, CFF
-//! cubics `Piece::Cubic`. Nothing is sampled. Where OpenSCAD's text lands is a fact of the
-//! libraries it reads fonts with, so this module reproduces their numbers, not just the
-//! idea:
+//! The glyphs are the font's own curves, unrounded: TrueType quadratics become
+//! `Piece::Quad`, CFF cubics `Piece::Cubic`, every control point the font's units times
+//! one exact scale, in double precision. Nothing is sampled. What is kept from OpenSCAD is
+//! its meaning, not its arithmetic:
 //!
-//! - OpenSCAD asks FreeType for a 100000-unit character size at 100 dpi, so an em is
-//!   `size * 100 / 72` long: `size` is about the height of a capital, not the em.
-//! - FreeType hands back every outline point and HarfBuzz every advance on a grid of 1/64
-//!   of a pixel (26.6 fixed point), and OpenSCAD divides those integers by 100000 before
-//!   scaling by `size`. One grid step is therefore `size * 1e-5`. The control points here
-//!   are computed on that same grid with FreeType's and HarfBuzz's integer rounding, so the
-//!   curves pass exactly through the points OpenSCAD samples instead of within a grid step
-//!   of them.
-//! - Most TrueType fonts ask for whole pixels per em (bit 3 of `head.flags`); FreeType
-//!   then scales outlines by the rounded ppem (2170), while advances keep the requested
-//!   scale. CFF outlines are scaled by the requested scale and rounded to the grid.
-//! - OpenSCAD loads glyphs hinted, but at 2170 pixels per em most fonts' own programs turn
-//!   hinting off, and FreeType's v40 interpreter never moves points across anyway. A font
-//!   whose program keeps vertical hinting on at that size (Tahoma, among those measured)
-//!   has its points moved by up to a pixel (about `size * 6e-4`) in OpenSCAD; that is not
-//!   reproduced here: no bytecode interpreter runs.
+//! - OpenSCAD asks FreeType for `size` points at 100 dpi, so an em is `size * 100 / 72`
+//!   long: `size` is about the height of a capital, not the em.
+//! - Shaping is rustybuzz (a port of HarfBuzz, OpenSCAD's shaper) on the font's own
+//!   tables; advances, kerning and mark offsets are its font-unit positions times the same
+//!   scale. Composite glyphs (accents) are assembled exactly.
+//! - The default font, the font name matching, and the halign, valign, spacing and
+//!   direction rules are OpenSCAD's. Alignment reads the glyphs' control boxes, as
+//!   OpenSCAD does, but unsnapped.
+//! - Vertical layouts (`ttb`, `btt`) use the vertical metrics OpenSCAD's libraries make up
+//!   for a font without them: the typographic height as the advance, each glyph's box
+//!   centered in it, half the advance width across.
 //!
-//! Shaping is rustybuzz (a port of HarfBuzz, OpenSCAD's shaper) on the font's own
-//! tables; kerning and mark offsets come from it in font units and are moved onto the grid
-//! the way HarfBuzz scales them. Vertical layouts take their advances and origins from the
-//! vertical metrics OpenSCAD's libraries make up for a font without them: the typographic
-//! height as the advance, each glyph's box centered in it, half the advance width across.
+//! OpenSCAD's own text differs from these curves by its libraries' rounding: FreeType and
+//! HarfBuzz place every point and advance on a grid of `size * 1e-5` (1/64 pixel at its
+//! 100000-point request), scale most TrueType outlines by a whole number of pixels per em
+//! (2170, about 6e-5 smaller than the exact scale), and snap the boxes alignment reads out
+//! to whole pixels (`size * 6.4e-4`). So OpenSCAD's placement and ours agree to a few grid
+//! steps, plus up to that snap where `valign` (or a vertical `halign`) reads a box. A font
+//! whose hinting program stays on at that size (Tahoma, among those measured) is moved by
+//! up to a further pixel in OpenSCAD.
 //!
 //! Fonts are found the way OpenSCAD's fontconfig setup finds them: its bundled Liberation
 //! fonts, OPENSCAD_FONT_PATH, then the user's and the system's font folders; names are
@@ -131,8 +129,8 @@ pub fn layout(t: &Text) -> Result<Laid, String> {
     let shaped = rustybuzz::shape(&font.shaper, &[], buf);
     let vertical = matches!(t.direction.parse::<rustybuzz::Direction>(), Ok(rustybuzz::Direction::TopToBottom | rustybuzz::Direction::BottomToTop));
 
-    // Place: pen positions in em-relative units (26.6 grid steps / 1e5), as OpenSCAD keeps them.
-    const STEP: f64 = 1e5;
+    // Place: pen positions as multiples of `size`, as OpenSCAD keeps them.
+    let u = font.unit;
     let mut glyphs = Vec::new();
     let mut cache: HashMap<u16, Arc<Glyph>> = HashMap::new();
     let (mut adv_x, mut adv_y) = (0.0f64, 0.0f64);
@@ -149,16 +147,16 @@ pub fn layout(t: &Text) -> Result<Laid, String> {
             }
         };
         let m = font.place(gid, pos, vertical);
-        let (gx, gy) = (m.x_off as f64 / STEP, m.y_off as f64 / STEP);
-        if let Some([x0, y0, x1, y1]) = g.grid_box {
-            ascent = ascent.max(y1 as f64 / STEP);
-            descent = descent.min(y0 as f64 / STEP);
-            left = left.min(adv_x + gx + x0 as f64 / STEP);
-            right = right.max(adv_x + gx + x1 as f64 / STEP);
+        let (gx, gy) = (m.x_off * u, m.y_off * u);
+        if let Some([x0, y0, x1, y1]) = g.control_box {
+            ascent = ascent.max(y1 * u);
+            descent = descent.min(y0 * u);
+            left = left.min(adv_x + gx + x0 * u);
+            right = right.max(adv_x + gx + x1 * u);
         }
         glyphs.push((g, gx, gy, adv_x, adv_y));
-        adv_x += m.x_adv as f64 / STEP * t.spacing;
-        adv_y += m.y_adv as f64 / STEP * t.spacing;
+        adv_x += m.x_adv * u * t.spacing;
+        adv_y += m.y_adv * u * t.spacing;
     }
 
     // Align (only when there is ink; otherwise nothing is drawn anyway).
@@ -215,7 +213,7 @@ pub fn layout(t: &Text) -> Result<Laid, String> {
     let mut pieces = Vec::new();
     for (g, gx, gy, px, py) in &glyphs {
         let (ox, oy) = (off_x + gx, off_y + gy);
-        let at = |p: [f64; 2]| V2::new(size * ((p[0] / STEP + ox) + px), size * ((p[1] / STEP + oy) + py));
+        let at = |p: [f64; 2]| V2::new(size * ((p[0] * u + ox) + px), size * ((p[1] * u + oy) + py));
         for p in &g.pieces {
             pieces.push(match p {
                 Raw::Line(a, b) => Piece::Line([at(*a), at(*b)]),
@@ -237,49 +235,13 @@ pub fn layout(t: &Text) -> Result<Laid, String> {
     Ok(Laid { outline, face: face_name, notes })
 }
 
-// ---- fixed-point arithmetic, as FreeType and HarfBuzz round -----------------------------
+// ---- one font, in font units ---------------------------------------------------------------
 
-/// a*b/65536, rounded half away from zero (FreeType's FT_MulFix).
-fn mul_fix(a: i64, b: i64) -> i64 {
-    let ab = a * b;
-    (ab + 0x8000 - i64::from(ab < 0)) >> 16
-}
+/// OpenSCAD's em, as a multiple of `size`: it asks FreeType for `size` points at 100 dpi,
+/// so an em is `size * 100 / 72` long.
+const EM: f64 = 100.0 / 72.0;
 
-/// a*65536/b, rounded half away from zero (FreeType's FT_DivFix).
-fn div_fix(a: i64, b: i64) -> i64 {
-    let s = (a < 0) != (b < 0);
-    let (a, b) = (a.abs(), b.abs());
-    let q = if b == 0 { 0x7FFF_FFFF } else { ((a << 16) + (b >> 1)) / b };
-    if s {
-        -q
-    } else {
-        q
-    }
-}
-
-/// a*b/c, rounded half away from zero (FreeType's FT_MulDiv).
-fn mul_div(a: i64, b: i64, c: i64) -> i64 {
-    let s = (a < 0) != (b < 0);
-    let (a, b) = (a.abs(), b.abs());
-    let d = if c > 0 { (a * b + (c >> 1)) / c } else { 0x7FFF_FFFF };
-    if s {
-        -d
-    } else {
-        d
-    }
-}
-
-fn pix_floor(x: i64) -> i64 {
-    x & !63
-}
-
-fn pix_ceil(x: i64) -> i64 {
-    (x + 63) & !63
-}
-
-// ---- one font at OpenSCAD's size ----------------------------------------------------------
-
-/// A piece in 26.6 grid units, relative to the glyph origin.
+/// A piece in font units, relative to the glyph origin.
 #[derive(Clone, Copy, Debug)]
 enum Raw {
     Line([f64; 2], [f64; 2]),
@@ -289,110 +251,67 @@ enum Raw {
 
 struct Glyph {
     pieces: Vec<Raw>,
-    /// The control box snapped out to whole pixels, `[x0, y0, x1, y1]` in grid units;
+    /// The box of all its points, on the curve or not, `[x0, y0, x1, y1]` in font units;
     /// `None` when the glyph has no ink.
-    grid_box: Option<[i64; 4]>,
+    control_box: Option<[f64; 4]>,
 }
 
-/// Where one shaped glyph goes, in grid units.
+/// Where one shaped glyph goes, in font units.
 struct Placed {
-    x_adv: i64,
-    y_adv: i64,
-    x_off: i64,
-    y_off: i64,
+    x_adv: f64,
+    y_adv: f64,
+    x_off: f64,
+    y_off: f64,
 }
 
 struct Font<'a> {
     shaper: rustybuzz::Face<'a>,
-    /// The scale of advances and metrics (16.16, font units to grid units).
-    metric_scale: i64,
-    /// The scale of outline points: the metric scale, or that of the rounded ppem.
-    outline_scale: i64,
-    /// HarfBuzz's multiplier for values in font units (16.16 of its own scale).
-    hb_mult: i64,
+    /// One font unit as a multiple of `size`.
+    unit: f64,
     glyf: Option<Glyf<'a>>,
     /// Typographic ascender and descender from OS/2 (or hhea), for vertical metrics.
-    v_ascender: i64,
-    v_descender: i64,
+    v_ascender: i32,
+    v_descender: i32,
 }
-
-/// The character size OpenSCAD requests (26.6 points) and the resolution it requests it at.
-const CHAR_SIZE: i64 = 100_000;
-const DPI: i64 = 100;
 
 impl<'a> Font<'a> {
     fn new(data: &'a [u8], index: u32) -> Option<Font<'a>> {
         let shaper = rustybuzz::Face::from_slice(data, index)?;
         let raw = shaper.raw_face();
-        let upem = i64::from(shaper.units_per_em());
+        let unit = EM / f64::from(shaper.units_per_em());
         let head = raw.table(ttf_parser::Tag::from_bytes(b"head"))?;
-        let head_flags = u16::from_be_bytes([*head.get(16)?, *head.get(17)?]);
         let long_loca = i16::from_be_bytes([*head.get(50)?, *head.get(51)?]) != 0;
-
-        // The pixel size FreeType derives from the request, and its scales.
-        let pixels = (CHAR_SIZE * DPI + 36) / 72;
-        let ppem = (pixels + 32) >> 6;
-        let metric_scale = div_fix(pixels, upem);
         let glyf = match (raw.table(ttf_parser::Tag::from_bytes(b"glyf")), raw.table(ttf_parser::Tag::from_bytes(b"loca"))) {
             (Some(glyf), Some(loca)) => Some(Glyf { glyf, loca, long: long_loca }),
             _ => None,
         };
-        // The whole-ppem request only exists in FreeType's TrueType driver.
-        let outline_scale = if glyf.is_some() && head_flags & 8 != 0 { div_fix(ppem << 6, upem) } else { metric_scale };
-        let hb_scale = (metric_scale * upem + (1 << 15)) >> 16;
-        let hb_mult = (hb_scale << 16) / upem;
         let (v_ascender, v_descender) = match raw.table(ttf_parser::Tag::from_bytes(b"OS/2")).and_then(ttf_parser::os2::Table::parse) {
-            Some(os2) => (i64::from(os2.typographic_ascender()), i64::from(os2.typographic_descender())),
-            None => (i64::from(shaper.ascender()), i64::from(shaper.descender())),
+            Some(os2) => (i32::from(os2.typographic_ascender()), i32::from(os2.typographic_descender())),
+            None => (i32::from(shaper.ascender()), i32::from(shaper.descender())),
         };
-        Some(Font { shaper, metric_scale, outline_scale, hb_mult, glyf, v_ascender, v_descender })
-    }
-
-    /// A value in font units the way HarfBuzz scales GPOS values.
-    fn hb(&self, v: i32) -> i64 {
-        (i64::from(v) * self.hb_mult + 32768) >> 16
-    }
-
-    /// An advance in font units as HarfBuzz's FreeType backend reports it: FreeType's
-    /// unhinted 16.16 advance, rounded to the grid.
-    fn ft_advance(&self, units: i64) -> i64 {
-        let v = mul_div(units, self.metric_scale, 64);
-        (v + (1 << 9)) >> 10
+        Some(Font { shaper, unit, glyf, v_ascender, v_descender })
     }
 
     fn place(&self, gid: u16, pos: &rustybuzz::GlyphPosition, vertical: bool) -> Placed {
         let id = ttf_parser::GlyphId(gid);
         if !vertical {
-            let hmtx = i32::from(self.shaper.glyph_hor_advance(id).unwrap_or(0));
-            let x_adv = if pos.x_advance == hmtx {
-                self.ft_advance(i64::from(hmtx))
-            } else if pos.x_advance == 0 {
-                0
-            } else {
-                self.ft_advance(i64::from(hmtx)) + self.hb(pos.x_advance - hmtx)
-            };
-            Placed { x_adv, y_adv: self.hb(pos.y_advance), x_off: self.hb(pos.x_offset), y_off: self.hb(pos.y_offset) }
-        } else {
-            // The vertical metrics OpenSCAD's libraries make up for a font without them
-            // (fitted to OpenSCAD's output, every glyph of the tested strings to the grid
-            // step): the advance is the typographic height, the glyph's box sits centered
-            // in it in whole font units, and the origin is half the advance width across.
-            // GPOS adjustments of a vertical run are not applied.
-            let (y_min, y_max) = self.shaper.glyph_bounding_box(id).map_or((0, 0), |b| (i64::from(b.y_min), i64::from(b.y_max)));
-            let (tsb, ah) = match (self.shaper.glyph_ver_advance(id), self.shaper.glyph_ver_side_bearing(id)) {
-                (Some(ah), Some(tsb)) => (i64::from(tsb), i64::from(ah)),
-                _ => {
-                    let ah = (self.v_ascender - self.v_descender).abs();
-                    ((ah - (y_max - y_min)) / 2, ah)
-                }
-            };
-            let v = mul_div(ah, self.metric_scale, 64);
-            let y_adv = (-v + (1 << 9)) >> 10;
-            let hmtx = i64::from(self.shaper.glyph_hor_advance(id).unwrap_or(0));
-            let origin_x = mul_fix(hmtx, self.metric_scale) / 2;
-            let origin_y = mul_fix(y_max, self.metric_scale) + mul_fix(tsb, self.metric_scale);
-            Placed { x_adv: 0, y_adv, x_off: -origin_x, y_off: -origin_y }
+            return Placed { x_adv: f64::from(pos.x_advance), y_adv: f64::from(pos.y_advance), x_off: f64::from(pos.x_offset), y_off: f64::from(pos.y_offset) };
         }
+        // The vertical metrics OpenSCAD's libraries make up for a font without them
+        // (fitted to OpenSCAD's output, every glyph of the tested strings): the advance is
+        // the typographic height, the glyph's box sits centered in it (its top bearing
+        // in whole font units, halved toward zero), and the origin is half the advance
+        // width across. GPOS adjustments of a vertical run are not applied.
+        let (y_min, y_max) = self.shaper.glyph_bounding_box(id).map_or((0, 0), |b| (i32::from(b.y_min), i32::from(b.y_max)));
+        let (tsb, ah) = match (self.shaper.glyph_ver_advance(id), self.shaper.glyph_ver_side_bearing(id)) {
+            (Some(ah), Some(tsb)) => (i32::from(tsb), i32::from(ah)),
+            _ => {
+                let ah = (self.v_ascender - self.v_descender).abs();
+                ((ah - (y_max - y_min)) / 2, ah)
+            }
+        };
+        let hmtx = f64::from(self.shaper.glyph_hor_advance(id).unwrap_or(0));
+        Placed { x_adv: 0.0, y_adv: -f64::from(ah), x_off: -hmtx / 2.0, y_off: -f64::from(y_max + tsb) }
     }
 
     fn glyph(&self, gid: u16) -> Result<Glyph, String> {
@@ -400,52 +319,47 @@ impl<'a> Font<'a> {
             Some(glyf) => {
                 let mut pts = Vec::new();
                 let mut ends = Vec::new();
-                glyf.load(gid, self.outline_scale, &mut pts, &mut ends, 0)?;
-                let grid_box = control_box(pts.iter().map(|p| (p.0, p.1)));
-                Ok(Glyph { pieces: decompose(&pts, &ends), grid_box })
+                glyf.load(gid, &mut pts, &mut ends, 0)?;
+                let control_box = control_box(pts.iter().map(|p| (p.0, p.1)));
+                Ok(Glyph { pieces: decompose(&pts, &ends), control_box })
             }
             None => {
-                // CFF: the font's cubics at the requested scale, each point rounded to the
-                // grid (what OpenSCAD's output shows FreeType doing at this size).
-                let s = self.metric_scale as f64 / 65536.0;
-                let mut b = Collect { s, pieces: Vec::new(), start: [0.0; 2], pen: [0.0; 2], points: Vec::new() };
+                // CFF: the font's cubics as they are.
+                let mut b = Collect { pieces: Vec::new(), start: [0.0; 2], pen: [0.0; 2], points: Vec::new() };
                 self.shaper.outline_glyph(ttf_parser::GlyphId(gid), &mut b);
-                let grid_box = control_box(b.points.into_iter());
-                Ok(Glyph { pieces: b.pieces, grid_box })
+                let control_box = control_box(b.points.into_iter());
+                Ok(Glyph { pieces: b.pieces, control_box })
             }
         }
     }
 }
 
-/// The control box of a glyph's points, snapped out to whole pixels; `None` without ink.
-fn control_box(pts: impl Iterator<Item = (i64, i64)>) -> Option<[i64; 4]> {
-    let mut b: Option<[i64; 4]> = None;
+/// The box of a glyph's points; `None` when it has none.
+fn control_box(pts: impl Iterator<Item = (f64, f64)>) -> Option<[f64; 4]> {
+    let mut b: Option<[f64; 4]> = None;
     for (x, y) in pts {
         b = Some(match b {
             None => [x, y, x, y],
             Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
         });
     }
-    let [x0, y0, x1, y1] = b?;
-    let g = [pix_floor(x0), pix_floor(y0), pix_ceil(x1), pix_ceil(y1)];
-    (g[2] > g[0] && g[3] > g[1]).then_some(g)
+    b
 }
 
-/// Collects a CFF outline in grid units.
+/// Collects a CFF outline in font units.
 struct Collect {
-    s: f64,
     pieces: Vec<Raw>,
     start: [f64; 2],
     pen: [f64; 2],
     /// Every point, on the curve or not, for the control box.
-    points: Vec<(i64, i64)>,
+    points: Vec<(f64, f64)>,
 }
 
 impl Collect {
     fn pt(&mut self, x: f32, y: f32) -> [f64; 2] {
-        let (x, y) = ((f64::from(x) * self.s).round() as i64, (f64::from(y) * self.s).round() as i64);
+        let (x, y) = (f64::from(x), f64::from(y));
         self.points.push((x, y));
-        [x as f64, y as f64]
+        [x, y]
     }
 }
 
@@ -478,13 +392,11 @@ impl ttf_parser::OutlineBuilder for Collect {
     }
 }
 
-/// Turns TrueType contours (grid points flagged on or off the curve) into pieces the way
-/// FreeType walks them: two off-curve points in a row imply an on-curve point halfway,
-/// halved by integer division, and a contour that starts off the curve starts at its last
-/// point, or halfway to it when that is off the curve too.
-fn decompose(pts: &[(i64, i64, bool)], ends: &[usize]) -> Vec<Raw> {
-    let f = |p: (i64, i64)| [p.0 as f64, p.1 as f64];
-    let mid = |a: (i64, i64), b: (i64, i64)| ((a.0 + b.0) / 2, (a.1 + b.1) / 2);
+/// Turns TrueType contours (points flagged on or off the curve) into pieces: two off-curve
+/// points in a row imply an on-curve point halfway between them, and a contour that starts
+/// off the curve starts at its last point, or halfway to it when that is off the curve too.
+fn decompose(pts: &[(f64, f64, bool)], ends: &[usize]) -> Vec<Raw> {
+    let mid = |a: [f64; 2], b: [f64; 2]| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
     let mut out = Vec::new();
     let mut first = 0;
     for &last in ends {
@@ -493,10 +405,10 @@ fn decompose(pts: &[(i64, i64, bool)], ends: &[usize]) -> Vec<Raw> {
         }
         let c = &pts[first..=last];
         first = last + 1;
-        let xy = |i: usize| (c[i].0, c[i].1);
+        let xy = |i: usize| [c[i].0, c[i].1];
         let n = c.len();
         // The start point and the order the rest are visited in.
-        let (start, order): ((i64, i64), Vec<usize>) = if c[0].2 {
+        let (start, order): ([f64; 2], Vec<usize>) = if c[0].2 {
             (xy(0), (1..n).collect())
         } else if c[n - 1].2 {
             (xy(n - 1), (0..n - 1).collect())
@@ -504,31 +416,31 @@ fn decompose(pts: &[(i64, i64, bool)], ends: &[usize]) -> Vec<Raw> {
             (mid(xy(0), xy(n - 1)), (0..n).collect())
         };
         let mut pen = start;
-        let mut ctrl: Option<(i64, i64)> = None;
+        let mut ctrl: Option<[f64; 2]> = None;
         for i in order {
             let p = xy(i);
             match (c[i].2, ctrl) {
                 (true, None) => {
-                    out.push(Raw::Line(f(pen), f(p)));
+                    out.push(Raw::Line(pen, p));
                     pen = p;
                 }
                 (true, Some(k)) => {
-                    out.push(Raw::Quad(f(pen), f(k), f(p)));
+                    out.push(Raw::Quad(pen, k, p));
                     pen = p;
                     ctrl = None;
                 }
                 (false, None) => ctrl = Some(p),
                 (false, Some(k)) => {
                     let m = mid(k, p);
-                    out.push(Raw::Quad(f(pen), f(k), f(m)));
+                    out.push(Raw::Quad(pen, k, m));
                     pen = m;
                     ctrl = Some(p);
                 }
             }
         }
         match ctrl {
-            Some(k) => out.push(Raw::Quad(f(pen), f(k), f(start))),
-            None => out.push(Raw::Line(f(pen), f(start))),
+            Some(k) => out.push(Raw::Quad(pen, k, start)),
+            None => out.push(Raw::Line(pen, start)),
         }
     }
     out
@@ -558,6 +470,10 @@ impl Reader<'_> {
     fn i16(&mut self) -> Result<i16, String> {
         Ok(self.u16()? as i16)
     }
+    /// An F2Dot14 number.
+    fn f2dot14(&mut self) -> Result<f64, String> {
+        Ok(f64::from(self.i16()?) / 16384.0)
+    }
 }
 
 impl Glyf<'_> {
@@ -576,9 +492,9 @@ impl Glyf<'_> {
         self.glyf.get(a..b)
     }
 
-    /// Appends glyph `gid`'s points, scaled to grid units the way FreeType's TrueType
-    /// loader does under OpenSCAD's load flags, and its contour ends.
-    fn load(&self, gid: u16, scale: i64, pts: &mut Vec<(i64, i64, bool)>, ends: &mut Vec<usize>, depth: u32) -> Result<(), String> {
+    /// Appends glyph `gid`'s points (font units, flagged on or off the curve) and its
+    /// contour ends; a composite's components are transformed and moved exactly.
+    fn load(&self, gid: u16, pts: &mut Vec<(f64, f64, bool)>, ends: &mut Vec<usize>, depth: u32) -> Result<(), String> {
         if depth > 16 {
             return Err(format!("glyph {gid}: composite glyphs nest too deep"));
         }
@@ -608,25 +524,25 @@ impl Glyf<'_> {
             }
             flags.truncate(n);
             let mut xs = Vec::with_capacity(n);
-            let mut v = 0i64;
+            let mut v = 0i32;
             for &f in &flags {
                 v += match (f & 2 != 0, f & 16 != 0) {
-                    (true, true) => i64::from(r.u8()?),
-                    (true, false) => -i64::from(r.u8()?),
+                    (true, true) => i32::from(r.u8()?),
+                    (true, false) => -i32::from(r.u8()?),
                     (false, true) => 0,
-                    (false, false) => i64::from(r.i16()?),
+                    (false, false) => i32::from(r.i16()?),
                 };
                 xs.push(v);
             }
-            let mut v = 0i64;
+            let mut v = 0i32;
             for (k, &f) in flags.iter().enumerate() {
                 v += match (f & 4 != 0, f & 32 != 0) {
-                    (true, true) => i64::from(r.u8()?),
-                    (true, false) => -i64::from(r.u8()?),
+                    (true, true) => i32::from(r.u8()?),
+                    (true, false) => -i32::from(r.u8()?),
                     (false, true) => 0,
-                    (false, false) => i64::from(r.i16()?),
+                    (false, false) => i32::from(r.i16()?),
                 };
-                pts.push((mul_fix(xs[k], scale), mul_fix(v, scale), f & 1 != 0));
+                pts.push((f64::from(xs[k]), f64::from(v), f & 1 != 0));
             }
             return Ok(());
         }
@@ -636,54 +552,49 @@ impl Glyf<'_> {
             let child = r.u16()?;
             let (a1, a2) = if flags & 1 != 0 {
                 if flags & 2 != 0 {
-                    (i64::from(r.i16()?), i64::from(r.i16()?))
+                    (i32::from(r.i16()?), i32::from(r.i16()?))
                 } else {
-                    (i64::from(r.u16()?), i64::from(r.u16()?))
+                    (i32::from(r.u16()?), i32::from(r.u16()?))
                 }
             } else if flags & 2 != 0 {
-                (i64::from(r.u8()? as i8), i64::from(r.u8()? as i8))
+                (i32::from(r.u8()? as i8), i32::from(r.u8()? as i8))
             } else {
-                (i64::from(r.u8()?), i64::from(r.u8()?))
+                (i32::from(r.u8()?), i32::from(r.u8()?))
             };
-            // The 2x2 matrix in 16.16 (F2Dot14 times 4): [xx, xy; yx, yy].
-            let mut m: Option<[i64; 4]> = None;
+            // The component's matrix [xx, xy; yx, yy].
+            let mut m: Option<[f64; 4]> = None;
             if flags & 8 != 0 {
-                let s = i64::from(r.i16()?) * 4;
-                m = Some([s, 0, 0, s]);
+                let s = r.f2dot14()?;
+                m = Some([s, 0.0, 0.0, s]);
             } else if flags & 0x40 != 0 {
-                let sx = i64::from(r.i16()?) * 4;
-                let sy = i64::from(r.i16()?) * 4;
-                m = Some([sx, 0, 0, sy]);
+                let sx = r.f2dot14()?;
+                let sy = r.f2dot14()?;
+                m = Some([sx, 0.0, 0.0, sy]);
             } else if flags & 0x80 != 0 {
-                let xx = i64::from(r.i16()?) * 4;
-                let yx = i64::from(r.i16()?) * 4;
-                let xy = i64::from(r.i16()?) * 4;
-                let yy = i64::from(r.i16()?) * 4;
+                let xx = r.f2dot14()?;
+                let yx = r.f2dot14()?;
+                let xy = r.f2dot14()?;
+                let yy = r.f2dot14()?;
                 m = Some([xx, xy, yx, yy]);
             }
             let base = pts.len();
-            self.load(child, scale, pts, ends, depth + 1)?;
+            self.load(child, pts, ends, depth + 1)?;
             if let Some([xx, xy, yx, yy]) = m {
                 for p in &mut pts[base..] {
                     let (x, y) = (p.0, p.1);
-                    p.0 = mul_fix(x, xx) + mul_fix(y, xy);
-                    p.1 = mul_fix(x, yx) + mul_fix(y, yy);
+                    p.0 = xx * x + xy * y;
+                    p.1 = yx * x + yy * y;
                 }
             }
             let (dx, dy) = if flags & 2 != 0 {
-                let (mut x, mut y) = (a1, a2);
+                let (mut x, mut y) = (f64::from(a1), f64::from(a2));
                 if let (Some([xx, xy, yx, yy]), true) = (m, flags & 0x800 != 0) {
                     // Offsets scaled by the component's own scale (the Apple convention),
                     // only when the font asks for it.
-                    let hx = ((xx as f64).hypot(xy as f64)).round() as i64;
-                    let hy = ((yy as f64).hypot(yx as f64)).round() as i64;
-                    x = mul_fix(x, hx);
-                    y = mul_fix(y, hy);
+                    x *= xx.hypot(xy);
+                    y *= yy.hypot(yx);
                 }
-                // Not rounded to the pixel grid even where the component asks for it
-                // (ROUND_XY_TO_GRID): at OpenSCAD's size the fonts' own programs turn
-                // hinting off, and its output (an accent at 136 units up) shows no rounding.
-                (mul_fix(x, scale), mul_fix(y, scale))
+                (x, y)
             } else {
                 // Point matching: a point of the glyph so far meets a point of the component.
                 let (k, l) = (a1 as usize, base + a2 as usize);
@@ -691,7 +602,7 @@ impl Glyf<'_> {
                 let p2 = pts.get(l).ok_or_else(|| format!("glyph {gid}: component anchor point {a2} is out of range"))?;
                 (p1.0 - p2.0, p1.1 - p2.1)
             };
-            if dx != 0 || dy != 0 {
+            if dx != 0.0 || dy != 0.0 {
                 for p in &mut pts[base..] {
                     p.0 += dx;
                     p.1 += dy;
@@ -1087,13 +998,5 @@ mod tests {
         let p = parse_pattern("A,B\\:C:weight=200");
         assert_eq!(p.families, vec!["A", "B:C"]);
         assert_eq!(p.weight, Some(700));
-    }
-
-    #[test]
-    fn fixed_point() {
-        assert_eq!(mul_fix(1409, 4444160), 95548);
-        assert_eq!(mul_fix(-0x8000, 1), -1);
-        assert_eq!(div_fix(138880, 2048), 4444160);
-        assert_eq!((pix_floor(-1), pix_ceil(1)), (-64, 64));
     }
 }
