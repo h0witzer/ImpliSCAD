@@ -471,12 +471,16 @@ precision on the full model, exact zeros by the zero rule (M0).
   cube from its corners, a rounded rectangle) agree to 5e-12 of the hull's size, always on
   the safe side; about 0.5 ms a point on one CPU thread. Nothing of the hull's surface is
   built: a per-query expanding polytope (EPA) was tried first and removed, as tessellation.
-  **The viewer refuses hulls for now.** A WGSL port of the search (hull.wgsl) validates but
-  spills on an integrated GPU (2.4 ms a point, long enough per batch to reset the display
-  driver) and single precision cannot close its bracket everywhere. Next: hull bricks baked
-  on the CPU, the caster reading them from the cache with no search per pixel; a GPU search
-  only if rebuilt as per-hull straight-line code with constants the compiler can fold and
-  state that fits in registers, measured in small batches.
+  A WGSL port of the search (hull.wgsl) validates but spills on an integrated GPU (2.4 ms a
+  point, long enough per batch to reset the display driver) and single precision cannot
+  close its bracket everywhere, so the GPU never runs it. *The viewer draws hulls,
+  2026-11-29:* a brick whose tape reads a hull is baked on the CPU (`bake::on_gpu`) and the
+  caster draws it from the cache alone. The bake reads a hull only as far as the value it
+  stores needs (`Tape::eval_ops_within`): to a quarter of a 16-bit step, and only until the
+  node is proven beyond the clamp band; min, max, negation and extrusion are monotone and
+  1-Lipschitz, so the stored value is the one an exact read gives. tests/fixtures/hull.scad
+  at 1200 x 700 baked in 48 s (4,995 hull bricks), against more than 5 minutes before the
+  early stop: far too slow, and the next thing to fix.
 - **`minkowski()`** with a convex operand, as a sweep. A sphere operand needs the exact
   distance of a boolean result, which is the open problem below.
 - **`offset()`** in 2D: exact for single primitives and polygons (the polygon's offset is

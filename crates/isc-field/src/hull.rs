@@ -790,8 +790,8 @@ impl Convex {
 
     /// The patch's floor at p (the best of g at its directions, and that direction) and its
     /// ceiling.
-    /// `best` is the best floor so far: a ceiling within the tolerance of it is enough.
-    fn bound(&self, q: &Patch, p: V3, best: f64) -> (f64, V3, f64) {
+    /// `best` is the best floor so far: a ceiling within `tol` of it is enough.
+    fn bound(&self, q: &Patch, p: V3, best: f64, tol: f64) -> (f64, V3, f64) {
         let k = if self.planar { 3 } else { 5 };
         let mut a = [V3::ZERO; 5];
         let mut floor = (f64::NEG_INFINITY, q.dirs[0]);
@@ -803,7 +803,7 @@ impl Convex {
             }
         }
         let a = fields(&a[..k], q.dirs[0], q.theta);
-        let enough = best.max(floor.0) + self.tol();
+        let enough = best.max(floor.0) + tol;
         let top = if self.planar { ceiling2(q.dirs[0], q.theta, &a, &q.dirs[..3], enough) } else { ceiling(q.face, (q.u0, q.u1, q.v0, q.v1), &a, enough) };
         (floor.0, floor.1, top)
     }
@@ -850,11 +850,30 @@ impl Convex {
     /// A floor and a ceiling on the signed distance at p, within `TOL` times the size of
     /// each other unless the budget ran out, and the floor's direction.
     pub fn bracket(&self, p: V3) -> (f64, f64, V3) {
-        let tol = self.tol();
+        self.bracket_with(p, self.tol(), f64::INFINITY)
+    }
+
+    /// The signed distance at p for a reader that needs it only to `tol` and only within
+    /// `band` of zero (a cache storing values clamped to a band): within `tol` of the
+    /// distance where that is within `band`, and otherwise beyond `band` on the same side.
+    /// Never larger in magnitude than the distance.
+    pub fn sd_within(&self, p: V3, tol: f64, band: f64) -> f64 {
+        let (lower, upper, _) = self.bracket_with(p, tol.max(self.tol()), band);
+        if lower > 0.0 {
+            lower
+        } else if upper < 0.0 {
+            upper
+        } else {
+            0.0
+        }
+    }
+
+    /// The bracket to `tol`, stopped early once it is proven beyond `band` either way.
+    fn bracket_with(&self, p: V3, tol: f64, band: f64) -> (f64, f64, V3) {
         let mut floor = (f64::NEG_INFINITY, V3::new(0.0, 0.0, 1.0));
         let mut queue = std::collections::BinaryHeap::with_capacity(4 * self.seed.len());
         let take = |q: Patch, floor: &mut (f64, V3), queue: &mut std::collections::BinaryHeap<Queued>| {
-            let (f, d, top) = self.bound(&q, p, floor.0);
+            let (f, d, top) = self.bound(&q, p, floor.0, tol);
             if f > floor.0 {
                 *floor = (f, d);
             }
@@ -866,7 +885,7 @@ impl Convex {
         let mut splits = 0;
         while let Some(top) = queue.pop() {
             // The highest ceiling left bounds every direction not yet ruled out.
-            if top.ceiling - floor.0 <= tol || splits >= BUDGET {
+            if top.ceiling - floor.0 <= tol || floor.0 > band || top.ceiling < -band || splits >= BUDGET {
                 return (floor.0, top.ceiling.max(floor.0), floor.1);
             }
             splits += 1;

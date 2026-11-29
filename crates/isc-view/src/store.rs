@@ -816,7 +816,7 @@ pub fn atlas_budget() -> u64 {
         let tape = self.cache.src.tape().expect("a store's model has a tape");
         let tapes: Vec<Arc<Vec<Op>>> = bricks.iter().map(|&b| p.tapes[p.at(b)].clone().expect("a brick to read has a tape")).collect();
         let origins: Vec<V3> = bricks.iter().map(|&b| p.first(b)).collect();
-        let (gpu, cpu): (Vec<usize>, Vec<usize>) = (0..bricks.len()).partition(|&i| crate::bake::pack_tape(&tapes[i]).is_some());
+        let (gpu, cpu): (Vec<usize>, Vec<usize>) = (0..bricks.len()).partition(|&i| crate::bake::on_gpu(tape, &tapes[i]));
         let mut done: Vec<(usize, Res)> = Vec::with_capacity(bricks.len());
         if !gpu.is_empty() {
             let o: Vec<V3> = gpu.iter().map(|&i| origins[i]).collect();
@@ -878,7 +878,9 @@ pub fn atlas_budget() -> u64 {
                         Brick::Solid => Res::Solid,
                         Brick::Words(w) => {
                             self.bake.write(&self.atlas, slots[i], &w);
-                            // Its tape is too long for the GPU: none for the caster.
+                            // Its tape is too long for the GPU or reads a hull
+                            // (`bake::on_gpu`): none for the caster, which draws it from
+                            // the cache.
                             self.pool.release(slots[i]);
                             self.queue.write_buffer(&self.tapes, slots[i] as u64 * 16, &[0u8; 16]);
                             Res::Slot(if positive(&w) { slots[i] | POSITIVE } else { slots[i] })

@@ -380,7 +380,9 @@ impl<S: FieldSource> Cache<S> {
     /// A node's stored value read in double precision from `ops` (a tape made for its
     /// brick), exact zeros by the zero rule (`isc_tape::Tape::lone_zero`, else the model's).
     pub fn stored(&self, t: &isc_tape::Tape, ops: &[Op], p: V3, clamp: f64, regs: &mut Vec<f64>) -> i16 {
-        let v = t.eval_ops(ops, p, regs);
+        // Stored to a 32767th of the clamp, so read to a quarter of that (hulls stop there,
+        // and beyond the clamp, sooner: `Tape::eval_ops_within`).
+        let v = t.eval_ops_within(ops, p, regs, clamp / (4.0 * 32767.0), clamp);
         quantize(v, clamp, || t.lone_zero(ops, regs).unwrap_or_else(|| self.src.inside(p)))
     }
 
@@ -444,9 +446,9 @@ self.stored(t, ops, p, clamp, regs)
                     .collect();
                 Brick::of(&q)
             };
-            // On the GPU where there is one and the brick's tape fits it.
+            // On the GPU where there is one and the brick's tape fits it (`bake::on_gpu`).
             let gpu: Vec<usize> = match self.src.gpu_bake() {
-                Some(_) => (0..todo.len()).filter(|&i| crate::bake::pack_tape(&tapes[&todo[i]]).is_some()).collect(),
+                Some(_) => (0..todo.len()).filter(|&i| crate::bake::on_gpu(t, &tapes[&todo[i]])).collect(),
                 None => Vec::new(),
             };
             let mut got: Vec<Option<Brick>> = vec![None; todo.len()];

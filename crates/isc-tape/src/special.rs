@@ -317,11 +317,19 @@ impl Tape {
 
     /// The value at p of `ops` (this tape's, or one specialized from it).
     pub fn eval_ops(&self, ops: &[Op], p: V3, regs: &mut Vec<f64>) -> f64 {
+        self.eval_ops_within(ops, p, regs, 0.0, f64::INFINITY)
+    }
+
+    /// The same for a reader that needs the value only to `tol` and within `band` of zero
+    /// (`Shape::sd_within`). min, max, negation and extrusion are monotone and 1-Lipschitz
+    /// in each operand, so the result is within `tol` of the exact one where that is within
+    /// `band`, and beyond `band` on the same side where that is.
+    pub fn eval_ops_within(&self, ops: &[Op], p: V3, regs: &mut Vec<f64>, tol: f64, band: f64) -> f64 {
         regs.clear();
         for op in ops {
             let v = match *op {
                 Op::Const(c) => c,
-                Op::Shape(k) => self.shapes[k as usize].sd(p),
+                Op::Shape(k) => self.shapes[k as usize].sd_within(p, tol, band),
                 Op::Min(a, b) => regs[a as usize].min(regs[b as usize]),
                 Op::Max(a, b) => regs[a as usize].max(regs[b as usize]),
                 Op::Neg(a) => -regs[a as usize],

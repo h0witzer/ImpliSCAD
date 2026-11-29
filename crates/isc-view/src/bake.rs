@@ -7,7 +7,7 @@
 use bytemuck::{Pod, Zeroable};
 use isc_field::geom::{Affine2, V2, V3};
 use isc_field::solid::Shape2;
-use isc_tape::{Kind, Lift, Op, Tape};
+use isc_tape::{Kind, Lift, Op, Shape, Tape};
 
 use crate::cache::WORDS;
 
@@ -172,7 +172,24 @@ fn plane_leaf(s: &Shape2) -> Option<(&Shape2, Affine2, f64)> {
 
 /// The model's shapes as the kernel reads them, and their tables; an error for a shape the
 /// interpreter cannot read.
-const HULL_NOT_YET: &str = "the viewer does not draw hull() yet (its field is exact on the CPU: impliscad's other commands read it); planned: hull bricks baked on the CPU";
+/// A shape kind the GPU never reads: a placeholder for a shape only the CPU evaluates.
+const CPU_ONLY: u32 = 255;
+
+/// Whether a shape is read on the CPU only (a hull, or a 2D hull in a plane).
+fn cpu_only(s: &Shape) -> bool {
+    match &s.kind {
+        Kind::Hull(_) => true,
+        Kind::Plane { shape, .. } => matches!(**shape, Shape2::Hull(_)),
+        _ => false,
+    }
+}
+
+/// Whether a brick's tape is baked on the GPU: it packs (`pack_tape`) and reads no shape the
+/// GPU leaves to the CPU. Otherwise the brick is read on the CPU and the caster gets no tape
+/// for it, so it is drawn from the cache alone.
+pub fn on_gpu(tape: &Tape, ops: &[Op]) -> bool {
+    pack_tape(ops).is_some() && !ops.iter().any(|op| matches!(*op, Op::Shape(k) if cpu_only(&tape.shapes[k as usize])))
+}
 
 fn pack(tape: &Tape) -> Result<(Vec<ShapeG>, Vec<[f32; 4]>), String> {
     let mut tables: Vec<[f32; 4]> = Vec::new();
@@ -227,11 +244,11 @@ fn pack(tape: &Tape) -> Result<(Vec<ShapeG>, Vec<[f32; 4]>), String> {
                     g.l0 = [f(sp.r), f(sp.wire), f(sp.p), f(sp.whole)];
                     g.l1 = [f(sp.rem), 0.0, 0.0, 0.0];
                 }
-                // The GPU search over directions spills on integrated GPUs (2.4 ms a point
-                // measured, past a display driver's reset time per batch); hull bricks are to be
-                // baked on the CPU and the caster to read them from the cache (planned).
-                Kind::Hull(_) => return Err(HULL_NOT_YET.into()),
-                Kind::Plane { shape, .. } if matches!(**shape, Shape2::Hull(_)) => return Err(HULL_NOT_YET.into()),
+                // Hulls are read on the CPU only (`on_gpu`): the search over directions
+                // spills on an integrated GPU (2.4 ms a point measured, long enough per batch
+                // to reset the display driver). No GPU tape reads this entry.
+                Kind::Hull(_) => g.k[0] = CPU_ONLY,
+                Kind::Plane { shape, .. } if matches!(**shape, Shape2::Hull(_)) => g.k[0] = CPU_ONLY,
                 Kind::Helix(h) => {
                     // The profile as one plane shape under its 2D maps; lift 3.
                     let (leaf, map2, div2) = plane_leaf(&h.field).ok_or("the viewer reads helical sweeps whose profile is one polygon, circle, rectangle or outline (under 2D maps); this one is built from booleans (planned)")?;

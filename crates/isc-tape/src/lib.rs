@@ -149,6 +149,27 @@ impl Shape {
 }
 
 impl Shape {
+    /// The shape's value at p for a reader that needs it only to `tol` and within `band` of
+    /// zero (`Convex::sd_within`): the same as `sd` except for hulls, which stop searching
+    /// once that is settled.
+    pub fn sd_within(&self, p: V3, tol: f64, band: f64) -> f64 {
+        let q = self.map.apply(p);
+        let d = self.div;
+        match &self.kind {
+            Kind::Hull(c) => c.sd_within(q, tol * d, band * d) / d,
+            Kind::Plane { lift: lift @ (Lift::Xy | Lift::Rz), map2, div2, shape } => match &**shape {
+                Shape2::Hull(h) => {
+                    let l = if *lift == Lift::Xy { V2::new(q.x, q.y) } else { V2::new(q.x.hypot(q.y), q.z) };
+                    let u = map2.apply(l);
+                    let k = d * div2;
+                    h.convex.sd_within(V3::new(u.x, u.y, 0.0), tol * k, band * k) / k
+                }
+                _ => self.sd(p),
+            },
+            _ => self.sd(p),
+        }
+    }
+
     /// Whether two shapes read the same everywhere: the same kind, numbers, map and
     /// divisor (tables compared entry by entry).
     pub fn same(&self, o: &Shape) -> bool {
