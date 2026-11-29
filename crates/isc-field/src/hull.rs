@@ -46,6 +46,17 @@ use crate::sweep::wedge_side;
 /// The tolerance on values, relative to the hull's size (`Convex::scale`).
 pub const TOL: f64 = 1e-12;
 
+/// Counts for the bake benchmark (tests only: a shared counter every thread bumps costs a
+/// multithreaded bake dearly).
+#[cfg(test)]
+pub static PROBE: [std::sync::atomic::AtomicUsize; 6] = [const { std::sync::atomic::AtomicUsize::new(0) }; 6];
+
+#[inline(always)]
+fn probe(_i: usize) {
+    #[cfg(test)]
+    PROBE[_i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Splits per query before the bracket so far is used.
 const BUDGET: usize = 20_000;
 
@@ -71,6 +82,68 @@ pub struct Convex {
     /// The first patches of directions with their support points, where every query
     /// starts.
     seed: Vec<Patch>,
+    /// Which set this is, for a reader's carried certificate (`sd_within`); copies share it,
+    /// being the same set.
+    id: u64,
+}
+
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A reader's certificate carried from one point to the next (`Convex::sd_within`): the
+/// tree of patches split so far, each node with a ceiling proven at some point (a leaf's
+/// from its support points, an inner node's the most of its children's there), and the
+/// direction of the last floor.
+struct Carried {
+    id: u64,
+    best: V3,
+    nodes: Vec<Node>,
+    /// Each node's patch, by the same number (apart: a visit reads only the node).
+    patches: Vec<Patch>,
+    /// The first `roots` nodes are the first patches (`Convex::seed`).
+    roots: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Node {
+    /// The patch's center direction and the angular radius of a cap about it holding it.
+    dir: V3,
+    theta: f64,
+    /// Where `ceiling` was proven; None before it ever was.
+    at: Option<V3>,
+    ceiling: f64,
+    kids: [u32; 4],
+    /// How many kids (0 for a leaf).
+    n: u8,
+}
+
+impl Node {
+    fn of(q: &Patch) -> Node {
+        Node { dir: q.dirs[0], theta: q.theta, at: None, ceiling: f64::INFINITY, kids: [0; 4], n: 0 }
+    }
+}
+
+/// Nodes a carried tree may hold before it starts again.
+const CARRY: usize = 4096;
+
+/// Hulls a thread carries trees for at once (a brick's tape may read several at every
+/// node); the one read longest ago goes first.
+const TREES: usize = 16;
+
+thread_local! {
+    static CARRIED: std::cell::RefCell<Vec<Carried>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A ceiling proven at a over the patch, moved to p: each half-space field n . (p - x) rises
+/// by n . (p - a), at most c . d + theta |d| over the cap of angular radius theta about c.
+fn carried(node: &Node, p: V3) -> f64 {
+    match node.at {
+        None => f64::INFINITY,
+        Some(a) if a == p => node.ceiling,
+        Some(a) => {
+            let d = p - a;
+            node.ceiling + node.dir.dot(d) + node.theta * d.len()
+        }
+    }
 }
 
 /// One convex piece, its support read in its own frame and carried by `map` into
@@ -198,6 +271,7 @@ fn pull2(m: &Affine2, d: V2) -> V2 {
 impl PartKind {
     /// The support point along d, in the piece's frame.
     pub fn support(&self, d: V3) -> V3 {
+        probe(2);
         match self {
             PartKind::Sphere { r } => {
                 let l = d.len();
@@ -476,8 +550,8 @@ fn in_cap(n: V3, c: V3, theta: f64) -> bool {
 
 /// The first patches: each face of the cube of directions in 4 x 4, or the circle in 64
 /// arcs.
-const FIRST: usize = 2;
-const FIRST_ARCS: usize = 64;
+const FIRST: usize = 1;
+const FIRST_ARCS: usize = 4;
 
 /// The direction of the largest n . a over the cap about c whose angular radius has this
 /// cosine and sine.
@@ -503,21 +577,25 @@ fn cap_argmax(c: V3, cos_t: f64, sin_t: f64, a: V3) -> V3 {
 /// times the difference (the one higher at the center goes, so nothing is lost where the
 /// other is lower over the whole patch). Dropping one can only raise the ceiling, so the
 /// cheaper is taken.
-fn fields(a: &[V3], c: V3, theta: f64) -> Vec<V3> {
+fn fields(a: &[V3], c: V3, theta: f64) -> ([V3; 5], usize) {
     let scale = a.iter().map(|x| x.len()).fold(0.0, f64::max);
     let close = scale * (16.0 * f64::EPSILON / theta.max(1e-300)).sqrt();
-    let mut keep: Vec<V3> = Vec::with_capacity(a.len());
+    let mut keep = [V3::ZERO; 5];
+    let mut n = 0;
     for &x in a {
-        match keep.iter().position(|&y| (x - y).len() < close) {
+        match keep[..n].iter().position(|&y| (x - y).len() < close) {
             Some(i) => {
                 if x.dot(c) < keep[i].dot(c) {
                     keep[i] = x;
                 }
             }
-            None => keep.push(x),
+            None => {
+                keep[n] = x;
+                n += 1;
+            }
         }
     }
-    keep
+    (keep, n)
 }
 
 /// A ceiling on g over a patch: the maximum over the patch's directions of the min of the
@@ -545,14 +623,18 @@ fn ceiling(face: u8, (u0, u1, v0, v1): (f64, f64, f64, f64), a: &[V3], enough: f
     let scale = a.iter().map(|x| x.len()).fold(0.0, f64::max);
     let margin = 16.0 * f64::EPSILON * scale;
     // L_j = l0 + l1 u + l2 v.
-    let l: Vec<[f64; 3]> = a.iter().map(|x| [x.dot(ax), x.dot(e1), x.dot(e2)]).collect();
+    let mut l = [[0.0; 3]; 5];
+    for (c, x) in l.iter_mut().zip(a) {
+        *c = [x.dot(ax), x.dot(e1), x.dot(e2)];
+    }
+    let l = &l[..k];
     let lmax = l.iter().map(|c| c[0].abs() + c[1].abs() + c[2].abs()).fold(0.0, f64::max);
     // Every field at (u, v), clamped into the square.
     let read = |u: f64, v: f64| -> [f64; 5] {
         let (u, v) = (if u.is_nan() { u0 } else { u.clamp(u0, u1) }, if v.is_nan() { v0 } else { v.clamp(v0, v1) });
         let n = 1.0 / (1.0 + u * u + v * v).sqrt();
         let mut f = [f64::INFINITY; 5];
-        for (x, c) in f.iter_mut().zip(&l) {
+        for (x, c) in f.iter_mut().zip(l) {
             *x = (c[0] + c[1] * u + c[2] * v) * n;
         }
         f
@@ -562,28 +644,43 @@ fn ceiling(face: u8, (u0, u1, v0, v1): (f64, f64, f64, f64), a: &[V3], enough: f
     // q (r + 2 s t + w t^2) = (p + q t)(s + w t), which is linear in t.
     let crit = |p: f64, q: f64, r: f64, s: f64, w: f64| (p * s - q * r) / (q * s - p * w);
 
-    // Smooth points: the corners, and each field's peak and its best point along each edge.
-    let mut smooth: Vec<[f64; 5]> = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)].iter().map(|&(u, v)| read(u, v)).collect();
-    for c in &l {
-        if c[0] > 0.0 {
-            smooth.push(read(c[1] / c[0], c[2] / c[0]));
-        }
-        for u in [u0, u1] {
-            smooth.push(read(u, crit(c[0] + c[1] * u, c[2], 1.0 + u * u, 0.0, 1.0)));
-        }
-        for v in [v0, v1] {
-            smooth.push(read(crit(c[0] + c[2] * v, c[1], 1.0 + v * v, 0.0, 1.0), v));
-        }
+    // Smooth points: the corners, then each field's peak and its best point along each edge.
+    let mut pts = [(0.0, 0.0); 29];
+    pts[..4].copy_from_slice(&[(u0, v0), (u1, v0), (u1, v1), (u0, v1)]);
+    for (j, c) in l.iter().enumerate() {
+        let at = 4 + 5 * j;
+        // A peak outside the face's hemisphere is clamped to the patch like any other.
+        pts[at] = if c[0] > 0.0 { (c[1] / c[0], c[2] / c[0]) } else { (u0, v0) };
+        pts[at + 1] = (u0, crit(c[0] + c[1] * u0, c[2], 1.0 + u0 * u0, 0.0, 1.0));
+        pts[at + 2] = (u1, crit(c[0] + c[1] * u1, c[2], 1.0 + u1 * u1, 0.0, 1.0));
+        pts[at + 3] = (crit(c[0] + c[2] * v0, c[1], 1.0 + v0 * v0, 0.0, 1.0), v0);
+        pts[at + 4] = (crit(c[0] + c[2] * v1, c[1], 1.0 + v1 * v1, 0.0, 1.0), v1);
     }
-    let mut best = smooth.iter().map(&lowest).fold(f64::NEG_INFINITY, f64::max);
-    // Each field's maximum over the patch.
-    let one: Vec<f64> = (0..k).map(|j| smooth.iter().map(|f| f[j]).fold(f64::NEG_INFINITY, f64::max) + margin).collect();
+    let pts = &pts[..4 + 5 * k];
+    // Each field's maximum over the patch: at its own candidates (the corners, its peak and
+    // its best points along the edges), which is all the common case reads.
+    let field = |j: usize, (u, v): (f64, f64)| {
+        let (u, v) = (if u.is_nan() { u0 } else { u.clamp(u0, u1) }, if v.is_nan() { v0 } else { v.clamp(v0, v1) });
+        (l[j][0] + l[j][1] * u + l[j][2] * v) / (1.0 + u * u + v * v).sqrt()
+    };
+    let mut one = [f64::INFINITY; 5];
+    for (j, o) in one.iter_mut().enumerate().take(k) {
+        *o = pts[..4].iter().chain(&pts[4 + 5 * j..9 + 5 * j]).map(|&q| field(j, q)).fold(f64::NEG_INFINITY, f64::max) + margin;
+    }
+    let one = &one[..k];
     // The least of those is a ceiling already; where it is low enough to set the patch
     // aside, the ties need not be solved.
     let first = one.iter().copied().fold(f64::INFINITY, f64::min);
     if first <= enough {
         return first;
     }
+    let mut smooth = [[f64::INFINITY; 5]; 29];
+    for (f, &(u, v)) in smooth.iter_mut().zip(pts) {
+        *f = read(u, v);
+    }
+    let smooth = &smooth[..pts.len()];
+    let mut best = smooth.iter().map(&lowest).fold(f64::NEG_INFINITY, f64::max);
+    probe(1);
 
     // Ties of two: where L_i = L_j, the line t0 + t1 u + t2 v = 0.
     let slope = 2.0 * lmax;
@@ -603,19 +700,23 @@ fn ceiling(face: u8, (u0, u1, v0, v1): (f64, f64, f64, f64), a: &[V3], enough: f
                 let (pu, pv) = (-t[0] * t[1] / tt, -t[0] * t[2] / tt);
                 let (du, dv) = (-t[2] / tl, t[1] / tl);
                 let s = crit(c[0] + c[1] * pu + c[2] * pv, c[1] * du + c[2] * dv, 1.0 + pu * pu + pv * pv, pu * du + pv * dv, 1.0);
-                let mut points = vec![(pu + s * du, pv + s * dv, tl)];
+                let mut points = [(0.0, 0.0, 0.0); 5];
+                points[0] = (pu + s * du, pv + s * dv, tl);
+                let mut np = 1;
                 for u in [u0, u1] {
                     if t[2] != 0.0 {
-                        points.push((u, -(t[0] + t[1] * u) / t[2], t[2].abs()));
+                        points[np] = (u, -(t[0] + t[1] * u) / t[2], t[2].abs());
+                        np += 1;
                     }
                 }
                 for v in [v0, v1] {
                     if t[1] != 0.0 {
-                        points.push((-(t[0] + t[2] * v) / t[1], v, t[1].abs()));
+                        points[np] = (-(t[0] + t[2] * v) / t[1], v, t[1].abs());
+                        np += 1;
                     }
                 }
                 let cap = one[i].min(one[j]);
-                for (u, v, w) in points {
+                for &(u, v, w) in &points[..np] {
                     let f = read(u, v);
                     let allow = slope * err * (1.0 + u.abs().min(1e3) + v.abs().min(1e3)) / w;
                     pair = pair.max((f[i].min(f[j]) + allow).min(cap));
@@ -719,7 +820,8 @@ impl Ord for Queued {
 
 impl Convex {
     pub fn new(parts: Vec<Part>, planar: bool) -> Convex {
-        let mut c = Convex { parts, planar, center: V3::ZERO, scale: 1.0, bounds: Aabb::EMPTY, seed: Vec::new() };
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut c = Convex { parts, planar, center: V3::ZERO, scale: 1.0, bounds: Aabb::EMPTY, seed: Vec::new(), id };
         c.measure();
         c.seed = if planar {
             let step = std::f64::consts::TAU / FIRST_ARCS as f64;
@@ -792,6 +894,7 @@ impl Convex {
     /// ceiling.
     /// `best` is the best floor so far: a ceiling within `tol` of it is enough.
     fn bound(&self, q: &Patch, p: V3, best: f64, tol: f64) -> (f64, V3, f64) {
+        probe(0);
         let k = if self.planar { 3 } else { 5 };
         let mut a = [V3::ZERO; 5];
         let mut floor = (f64::NEG_INFINITY, q.dirs[0]);
@@ -802,9 +905,10 @@ impl Convex {
                 floor = (g, q.dirs[i]);
             }
         }
-        let a = fields(&a[..k], q.dirs[0], q.theta);
+        let (a, n) = fields(&a[..k], q.dirs[0], q.theta);
+        let a = &a[..n];
         let enough = best.max(floor.0) + tol;
-        let top = if self.planar { ceiling2(q.dirs[0], q.theta, &a, &q.dirs[..3], enough) } else { ceiling(q.face, (q.u0, q.u1, q.v0, q.v1), &a, enough) };
+        let top = if self.planar { ceiling2(q.dirs[0], q.theta, a, &q.dirs[..3], enough) } else { ceiling(q.face, (q.u0, q.u1, q.v0, q.v1), a, enough) };
         (floor.0, floor.1, top)
     }
 
@@ -857,15 +961,106 @@ impl Convex {
     /// `band` of zero (a cache storing values clamped to a band): within `tol` of the
     /// distance where that is within `band`, and otherwise beyond `band` on the same side.
     /// Never larger in magnitude than the distance.
+    ///
+    /// Made for reading many nearby points in turn (a cache's nodes): each thread carries
+    /// its tree of patches from one point to the next (`Carried`). A ceiling proven at a
+    /// holds at p raised by the most n . (p - a) over its patch, so a whole subtree far from
+    /// the answer is set aside by one carried ceiling, and only patches the move could
+    /// matter for are proven again or split. The floor starts from the last point's best
+    /// direction. The roots still cover every direction and every carried ceiling is still a
+    /// bound, so the value is what a fresh search to `tol` would allow.
     pub fn sd_within(&self, p: V3, tol: f64, band: f64) -> f64 {
-        let (lower, upper, _) = self.bracket_with(p, tol.max(self.tol()), band);
-        if lower > 0.0 {
-            lower
-        } else if upper < 0.0 {
-            upper
-        } else {
-            0.0
+        let tol = tol.max(self.tol());
+        CARRIED.with(|cell| {
+            let mut trees = cell.borrow_mut();
+            // This hull's tree to the front, or a fresh one there.
+            match trees.iter().position(|c| c.id == self.id && c.nodes.len() <= CARRY) {
+                Some(i) => trees[..=i].rotate_right(1),
+                None => {
+                    trees.retain(|c| c.id != self.id);
+                    trees.truncate(TREES - 1);
+                    let nodes = self.seed.iter().map(Node::of).collect();
+                    trees.insert(0, Carried { id: self.id, best: V3::new(0.0, 0.0, 1.0), nodes, patches: self.seed.clone(), roots: self.seed.len() });
+                }
+            }
+            let c = &mut trees[0];
+            let mut floor = (c.best.dot(p) - self.reach(c.best), c.best);
+            // The roots (six faces, or four arcs), highest carried ceiling first; no allocation
+            // here, as many threads read at once.
+            let mut roots = [(f64::NEG_INFINITY, 0u32); 6];
+            let nr = c.roots.min(6);
+            for (k, r) in roots.iter_mut().enumerate().take(nr) {
+                *r = (carried(&c.nodes[k], p), k as u32);
+            }
+            roots[..nr].sort_by(|x, y| y.0.total_cmp(&x.0));
+            let mut upper = f64::NEG_INFINITY;
+            for &(_, k) in &roots[..nr] {
+                upper = upper.max(self.visit(c, k, p, &mut floor, tol, band));
+            }
+            c.best = floor.1;
+            let upper = upper.max(floor.0);
+            if floor.0 > 0.0 {
+                floor.0
+            } else if upper < 0.0 {
+                upper
+            } else {
+                0.0
+            }
+        })
+    }
+
+    /// A ceiling at p over node k's directions, refining the node where its carried ceiling
+    /// is not settled: above the floor by more than `tol`, and not beyond `band`.
+    fn visit(&self, c: &mut Carried, k: u32, p: V3, floor: &mut (f64, V3), tol: f64, band: f64) -> f64 {
+        probe(4);
+        let node = c.nodes[k as usize];
+        let settled = |b: f64, floor: f64| b <= floor + tol || floor > band || b < -band;
+        let b = carried(&node, p);
+        if settled(b, floor.0) {
+            return b;
         }
+        if node.n == 0 {
+            let mut ceiling = b;
+            let patch = c.patches[k as usize];
+            if node.at != Some(p) {
+                let (f, d, top) = self.bound(&patch, p, floor.0, tol);
+                if f > floor.0 {
+                    *floor = (f, d);
+                }
+                c.nodes[k as usize].at = Some(p);
+                c.nodes[k as usize].ceiling = top;
+                ceiling = top;
+                if settled(top, floor.0) {
+                    return top;
+                }
+            }
+            // Too small to split further: its ceiling stands.
+            if patch.u1 - patch.u0 <= 1e-12 * (1.0 + patch.u0.abs()) {
+                return ceiling;
+            }
+            probe(3);
+            let base = c.nodes.len() as u32;
+            let kids = self.children(&patch);
+            for (i, q) in kids.iter().enumerate() {
+                c.nodes.push(Node::of(q));
+                c.patches.push(*q);
+                c.nodes[k as usize].kids[i] = base + i as u32;
+            }
+            c.nodes[k as usize].n = kids.len() as u8;
+        }
+        let inner = c.nodes[k as usize];
+        let mut order = [(f64::NEG_INFINITY, 0u32); 4];
+        for (o, &j) in order.iter_mut().zip(&inner.kids[..inner.n as usize]) {
+            *o = (carried(&c.nodes[j as usize], p), j);
+        }
+        order[..inner.n as usize].sort_by(|x, y| y.0.total_cmp(&x.0));
+        let mut r = f64::NEG_INFINITY;
+        for &(_, j) in &order[..inner.n as usize] {
+            r = r.max(self.visit(c, j, p, floor, tol, band));
+        }
+        c.nodes[k as usize].at = Some(p);
+        c.nodes[k as usize].ceiling = r;
+        r
     }
 
     /// The bracket to `tol`, stopped early once it is proven beyond `band` either way.
@@ -889,6 +1084,7 @@ impl Convex {
                 return (floor.0, top.ceiling.max(floor.0), floor.1);
             }
             splits += 1;
+            probe(3);
             for q in self.children(&top.patch) {
                 take(q, &mut floor, &mut queue);
             }
@@ -962,3 +1158,8 @@ pub fn specimen_solid() -> Solid {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn held_count() -> usize {
+    CARRIED.with(|c| c.borrow().first().map_or(0, |c| c.nodes.len()))
+}

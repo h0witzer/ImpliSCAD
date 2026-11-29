@@ -58,6 +58,9 @@ pub enum Special {
 #[derive(Default)]
 pub struct Scratch {
     val: Vec<f64>,
+    /// How far each value may be from the exact one (a hull read only as far as the
+    /// region needs: `Shape::read_within`); infinite where only its side is known.
+    err: Vec<f64>,
     lo: Vec<f64>,
     hi: Vec<f64>,
     fate: Vec<Fate>,
@@ -74,6 +77,7 @@ impl Tape {
             return Special::Above;
         }
         s.val.clear();
+        s.err.clear();
         s.lo.clear();
         s.hi.clear();
         s.fate.clear();
@@ -84,42 +88,60 @@ impl Tape {
             other => other,
         };
         for op in ops {
-            let (v, mut lo, mut hi) = match *op {
-                Op::Const(c) => (c, c, c),
+            // Every operation above the shapes is 1-Lipschitz in each operand, so a value's
+            // error is at most its operands' largest.
+            let e = match *op {
+                Op::Const(_) | Op::Shape(_) => 0.0,
+                Op::Min(a, b) | Op::Max(a, b) | Op::Extrude(a, b) => s.err[a as usize].max(s.err[b as usize]),
+                Op::Neg(a) => s.err[a as usize],
+                Op::Sector(a, b, w) => s.err[a as usize].max(s.err[b as usize]).max(s.err[w as usize]),
+            };
+            let (v, mut lo, mut hi, e) = match *op {
+                Op::Const(c) => (c, c, c, 0.0),
                 Op::Shape(k) => {
-                    let v = self.shapes[k as usize].sd(center);
-                    (v, v - r, v + r)
+                    // A hull is read only as well as the region needs: to a thousandth of
+                    // its radius, and only until it is beyond the radius and the window.
+                    let (v, e) = self.shapes[k as usize].read_within(center, 1e-3 * r, r + window);
+                    if e.is_infinite() {
+                        if v > 0.0 {
+                            (v, v - r, f64::INFINITY, e)
+                        } else {
+                            (v, f64::NEG_INFINITY, v + r, e)
+                        }
+                    } else {
+                        (v, v - r - e, v + r + e, e)
+                    }
                 }
                 Op::Min(a, b) => {
                     let (a, b) = (a as usize, b as usize);
-                    (s.val[a].min(s.val[b]), s.lo[a].min(s.lo[b]), s.hi[a].min(s.hi[b]))
+                    (s.val[a].min(s.val[b]), s.lo[a].min(s.lo[b]), s.hi[a].min(s.hi[b]), e)
                 }
                 Op::Max(a, b) => {
                     let (a, b) = (a as usize, b as usize);
-                    (s.val[a].max(s.val[b]), s.lo[a].max(s.lo[b]), s.hi[a].max(s.hi[b]))
+                    (s.val[a].max(s.val[b]), s.lo[a].max(s.lo[b]), s.hi[a].max(s.hi[b]), e)
                 }
-                Op::Neg(a) => (-s.val[a as usize], -s.hi[a as usize], -s.lo[a as usize]),
+                Op::Neg(a) => (-s.val[a as usize], -s.hi[a as usize], -s.lo[a as usize], e),
                 Op::Extrude(d, w) => {
                     let (d, w) = (d as usize, w as usize);
                     // extrude(d, w) >= max(d, w).
-                    (extrude(s.val[d], s.val[w]), s.lo[d].max(s.lo[w]), f64::INFINITY)
+                    (extrude(s.val[d], s.val[w]), s.lo[d].max(s.lo[w]), f64::INFINITY, e)
                 }
                 Op::Sector(a, b, w) => {
                     let (a, b, w) = (a as usize, b as usize, w as usize);
                     let v = if s.val[w] <= 0.0 { s.val[a] } else { s.val[b] };
                     // Wholly in the wedge it is a, wholly outside b, else either.
                     if s.hi[w] <= 0.0 {
-                        (v, s.lo[a], s.hi[a])
+                        (v, s.lo[a], s.hi[a], e)
                     } else if s.lo[w] > 0.0 {
-                        (v, s.lo[b], s.hi[b])
+                        (v, s.lo[b], s.hi[b], e)
                     } else {
-                        (v, s.lo[a].min(s.lo[b]), s.hi[a].max(s.hi[b]))
+                        (v, s.lo[a].min(s.lo[b]), s.hi[a].max(s.hi[b]), e)
                     }
                 }
             };
             if v.is_finite() && !matches!(op, Op::Const(_)) {
-                lo = lo.max(v - r);
-                hi = hi.min(v + r);
+                lo = lo.max(v - r - e);
+                hi = hi.min(v + r + e);
             }
             let fate = if lo >= window {
                 Fate::Above
@@ -175,6 +197,7 @@ impl Tape {
                 }
             };
             s.val.push(v);
+            s.err.push(e);
             s.lo.push(lo);
             s.hi.push(hi);
             s.fate.push(fate);

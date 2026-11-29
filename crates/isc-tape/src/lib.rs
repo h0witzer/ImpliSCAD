@@ -170,6 +170,23 @@ impl Shape {
         }
     }
 
+    /// The shape's value at p as `sd_within` reads it, and how far it may be from the exact
+    /// value: 0 for every shape but a hull, `tol` for a hull's value within `band`, and
+    /// infinite for one beyond it (then only its side is known: the value is a bound on that
+    /// side).
+    pub fn read_within(&self, p: V3, tol: f64, band: f64) -> (f64, f64) {
+        let hull = match &self.kind {
+            Kind::Hull(_) => true,
+            Kind::Plane { shape, .. } => matches!(**shape, Shape2::Hull(_)),
+            _ => false,
+        };
+        if !hull {
+            return (self.sd(p), 0.0);
+        }
+        let v = self.sd_within(p, tol, band);
+        (v, if v.abs() > band { f64::INFINITY } else { tol })
+    }
+
     /// Whether two shapes read the same everywhere: the same kind, numbers, map and
     /// divisor (tables compared entry by entry).
     pub fn same(&self, o: &Shape) -> bool {

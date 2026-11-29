@@ -380,9 +380,12 @@ impl<S: FieldSource> Cache<S> {
     /// A node's stored value read in double precision from `ops` (a tape made for its
     /// brick), exact zeros by the zero rule (`isc_tape::Tape::lone_zero`, else the model's).
     pub fn stored(&self, t: &isc_tape::Tape, ops: &[Op], p: V3, clamp: f64, regs: &mut Vec<f64>) -> i16 {
-        // Stored to a 32767th of the clamp, so read to a quarter of that (hulls stop there,
-        // and beyond the clamp, sooner: `Tape::eval_ops_within`).
-        let v = t.eval_ops_within(ops, p, regs, clamp / (4.0 * 32767.0), clamp);
+        // Read to h / 256 (hulls stop there, and beyond the clamp sooner:
+        // `Tape::eval_ops_within`): a cell is drawn by trilinear interpolation of its corners,
+        // whose own error on a curved surface is near h / 32, so nodes read to h / 256 sit an
+        // order below what the cache can show. (The 16-bit step, a 32767th of the clamp, is
+        // the storage's resolution, not an accuracy the picture can use.)
+        let v = t.eval_ops_within(ops, p, regs, clamp / (256.0 * 3f64.sqrt()), clamp);
         quantize(v, clamp, || t.lone_zero(ops, regs).unwrap_or_else(|| self.src.inside(p)))
     }
 

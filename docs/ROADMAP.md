@@ -480,7 +480,14 @@ precision on the full model, exact zeros by the zero rule (M0).
   node is proven beyond the clamp band; min, max, negation and extrusion are monotone and
   1-Lipschitz, so the stored value is the one an exact read gives. tests/fixtures/hull.scad
   at 1200 x 700 baked in 48 s (4,995 hull bricks), against more than 5 minutes before the
-  early stop: far too slow, and the next thing to fix.
+  early stop. *Then 7.5 s:* the bake reads to h / 256 (a cell is drawn by trilinear
+  interpolation, whose own error on a curve is near h / 32), and each thread carries its tree
+  of patches from node to node (`Convex::sd_within`): a ceiling proven at a holds at p raised
+  by the most n . (p - a) over its patch, so whole regions of directions stay set aside and a
+  node on a curve needs 2 to 4 fresh bounds; the specializer reads hulls the same way, with
+  the error carried through its intervals. 3.6 million reads at 1 to 2 us of wall time each
+  (16 threads on 8 cores, memory-bound): seconds, not a fraction of one. Next: the search on
+  the GPU, from support points precomputed per patch, in registers, in small batches.
 - **`minkowski()`** with a convex operand, as a sweep. A sphere operand needs the exact
   distance of a boolean result, which is the open problem below.
 - **`offset()`** in 2D: exact for single primitives and polygons (the polygon's offset is

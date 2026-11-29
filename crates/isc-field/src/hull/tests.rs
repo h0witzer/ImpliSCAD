@@ -353,3 +353,157 @@ fn timing() {
     let sum: f64 = pts.iter().map(|&p| c.sd(p)).sum();
     eprintln!("{:.2} us per point ({sum})", t.elapsed().as_secs_f64() * 1e6 / pts.len() as f64);
 }
+
+/// The bake's reads: every node of 40 bricks of 8 cells (0.25 mm) on the surface of the
+/// fixture's rounded box, read to a quarter of a 16-bit step of the clamp band and only
+/// until proven beyond it (as isc-view's cache reads them).
+#[test]
+#[ignore]
+fn bake_bench() {
+    let mut src = String::from("hull() {");
+    for k in 0..8 {
+        let s = |b: usize, v: f64| if k & b == 0 { -v } else { v };
+        src += &format!("{} sphere(r = 3);", at(s(1, 12.0), s(2, 8.0), s(4, 4.0)));
+    }
+    src += "}";
+    let s = read(&src);
+    let c = hull_of(&s);
+    let h = 0.25;
+    let clamp = h * 3f64.sqrt();
+    let tol = clamp / (4.0 * 32767.0);
+    let side = 8.0 * h;
+    let mut r = rng(5);
+    let mut bricks = Vec::new();
+    while bricks.len() < 40 {
+        // A brick whose box the surface passes through.
+        let p = V3::new(40.0 * r() - 20.0, 30.0 * r() - 15.0, 18.0 * r() - 9.0);
+        let o = V3::new((p.x / side).floor() * side, (p.y / side).floor() * side, (p.z / side).floor() * side);
+        if c.sd(o + V3::new(side, side, side) * 0.5).abs() < side * 0.87 {
+            bricks.push(o);
+        }
+    }
+    let nodes: Vec<V3> = bricks.iter().flat_map(|&o| (0..729).map(move |n| o + V3::new((n % 9) as f64, ((n / 9) % 9) as f64, (n / 81) as f64) * h)).collect();
+    for (label, tol) in [("a quarter step", tol), ("h/256", h / 256.0), ("h/64", h / 64.0)] {
+        for x in &PROBE {
+            x.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        let t = std::time::Instant::now();
+        let got: Vec<f64> = nodes.iter().map(|&p| c.sd_within(p, tol, clamp)).collect();
+        let us = t.elapsed().as_secs_f64() * 1e6 / nodes.len() as f64;
+        let n = nodes.len() as f64;
+        let counts: Vec<f64> = (0..4).map(|i| PROBE[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / n).collect();
+        let g = |i: usize| counts[i];
+        eprintln!("  held now: {}", super::held_count());
+        // Against the exact field, as the cache stores it (clamped to the band).
+        let worst = nodes.iter().zip(&got).step_by(7).map(|(&p, &v)| (v.clamp(-clamp, clamp) - c.sd(p).clamp(-clamp, clamp)).abs()).fold(0.0, f64::max);
+        eprintln!("{label}: {us:.2} us a node over {} nodes, worst stored error {worst:e} (tol {tol:e}); bounds {:.1}, tie solves {:.1}, part supports {:.1}, splits {:.1}", nodes.len(), g(0), g(1), g(2), g(3));
+        for (k, (&p, &v)) in nodes.iter().zip(&got).enumerate().step_by(7) {
+            let e = c.sd(p);
+            if (v.clamp(-clamp, clamp) - e.clamp(-clamp, clamp)).abs() > tol * 1.0001 {
+                eprintln!("  node {k} at {p:?}: read {v}, exact {e}, previous node {:?}", nodes.get(k.wrapping_sub(1)));
+                break;
+            }
+        }
+        assert!(worst <= tol * 1.0001, "{label}: {worst} past {tol}");
+    }
+}
+
+/// The bake's reads (as `bake_bench`, at h / 256) on each hull of tests/fixtures/hull.scad.
+#[test]
+#[ignore]
+fn bake_bench_fixture() {
+    let corners = |r: &str, xs: [f64; 2], ys: [f64; 2], zs: &[f64]| {
+        let mut out = String::new();
+        for &x in &xs {
+            for &y in &ys {
+                for &z in zs {
+                    out += &format!("{} {r};", at(x, y, z));
+                }
+            }
+        }
+        out
+    };
+    let hulls = [
+        ("rounded box", format!("hull() {{ {} }}", corners("sphere(r = 3)", [-12.0, 12.0], [-8.0, 8.0], &[-4.0, 4.0]))),
+        ("rounded plate", format!("hull() {{ {} }}", corners("cylinder(h = 4, r1 = 4, r2 = 4, center = false)", [-10.0, 10.0], [-6.0, 6.0], &[0.0]))),
+        ("2D slot", format!("linear_extrude(height = 6, center = false) hull() {{ {} circle(r = 4); {} circle(r = 4); {} square(size = [6, 6], center = true); }}", at(-14.0, 0.0, 0.0), at(14.0, 0.0, 0.0), at(0.0, 9.0, 0.0))),
+        ("cone and box", "hull() { cylinder(h = 16, r1 = 8, r2 = 2, center = false); multmatrix([[0.6124, -0.3536, 0.7071, 10], [0.6124, 0.6124, -0.5, 0], [-0.5, 0.7071, 0.5, 2], [0, 0, 0, 1]]) cube(size = [6, 6, 10], center = true); }".to_string()),
+        ("hull of capsules", format!("hull() {{ hull() {{ {} sphere(r = 4); {} sphere(r = 4); }} hull() {{ {} sphere(r = 2); {} sphere(r = 2); }} }}", at(-10.0, 0.0, 0.0), at(10.0, 0.0, 0.0), at(0.0, -12.0, 0.0), at(0.0, 12.0, 6.0))),
+    ];
+    let h = 0.25;
+    let clamp = h * 3f64.sqrt();
+    let tol = h / 256.0;
+    let side = 8.0 * h;
+    for (label, src) in hulls {
+        let s = read(&src);
+        let b = s.bounds();
+        let mut r = rng(5);
+        let mut bricks = Vec::new();
+        while bricks.len() < 40 {
+            let p = b.min + V3::new(b.size().x * r(), b.size().y * r(), b.size().z * r());
+            let o = V3::new((p.x / side).floor() * side, (p.y / side).floor() * side, (p.z / side).floor() * side);
+            if s.sd(o + V3::new(side, side, side) * 0.5).abs() < side * 0.87 {
+                bricks.push(o);
+            }
+        }
+        let nodes: Vec<V3> = bricks.iter().flat_map(|&o| (0..729).map(move |n| o + V3::new((n % 9) as f64, ((n / 9) % 9) as f64, (n / 81) as f64) * h)).collect();
+        let (c, plane) = match &s {
+            Solid::Hull(x) => (&x.convex, false),
+            Solid::Extrude { shape, .. } => match &**shape {
+                Shape2::Hull(x) => (&x.convex, true),
+                _ => panic!(),
+            },
+            _ => panic!(),
+        };
+        let at2 = |p: V3| if plane { V3::new(p.x, p.y, 0.0) } else { p };
+        for x in &PROBE {
+            x.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        let t = std::time::Instant::now();
+        let got: Vec<f64> = nodes.iter().map(|&p| c.sd_within(at2(p), tol, clamp)).collect();
+        let us = t.elapsed().as_secs_f64() * 1e6 / nodes.len() as f64;
+        let n = nodes.len() as f64;
+        let g: Vec<f64> = (0..6).map(|i| PROBE[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / n).collect();
+        eprintln!("  {label}: visits {:.1}, bounds {:.2}, tie solves {:.2}, part supports {:.1}, splits {:.2}", g[4], g[0], g[1], g[2], g[3]);
+        let worst = nodes.iter().zip(&got).step_by(13).map(|(&p, &v)| (v.clamp(-clamp, clamp) - c.sd(at2(p)).clamp(-clamp, clamp)).abs()).fold(0.0, f64::max);
+        eprintln!("{label}: {us:.2} us a node over {} nodes, worst stored error {worst:e} (tol {tol:e})", nodes.len());
+        assert!(worst <= tol * 1.0001, "{label}");
+    }
+}
+
+/// `bake_bench`'s rounded box, its bricks read one per thread at once as the bake does,
+/// against the same reads on one thread: what threads cost per read.
+#[test]
+#[ignore]
+fn bake_bench_threads() {
+    let mut src = String::from("hull() {");
+    for k in 0..8 {
+        let s = |b: usize, v: f64| if k & b == 0 { -v } else { v };
+        src += &format!("{} sphere(r = 3);", at(s(1, 12.0), s(2, 8.0), s(4, 4.0)));
+    }
+    src += "}";
+    let s = read(&src);
+    let c = hull_of(&s);
+    let (h, side) = (0.25, 2.0);
+    let clamp = h * 3f64.sqrt();
+    let mut r = rng(5);
+    let mut bricks = Vec::new();
+    while bricks.len() < 320 {
+        let p = V3::new(40.0 * r() - 20.0, 30.0 * r() - 15.0, 18.0 * r() - 9.0);
+        let o = V3::new((p.x / side).floor() * side, (p.y / side).floor() * side, (p.z / side).floor() * side);
+        if c.sd(o + V3::new(1.0, 1.0, 1.0)).abs() < side * 0.87 {
+            bricks.push(o);
+        }
+    }
+    let read_brick = |o: &V3| (0..729).map(|n| c.sd_within(*o + V3::new((n % 9) as f64, ((n / 9) % 9) as f64, (n / 81) as f64) * h, h / 256.0, clamp)).sum::<f64>();
+    let n = (bricks.len() * 729) as f64;
+    let t = std::time::Instant::now();
+    let one: f64 = bricks.iter().map(read_brick).sum();
+    let single = t.elapsed().as_secs_f64();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let t = std::time::Instant::now();
+    let chunks: Vec<&[V3]> = bricks.chunks(bricks.len().div_ceil(threads)).collect();
+    let all: f64 = std::thread::scope(|sc| chunks.iter().map(|ch| sc.spawn(|| ch.iter().map(read_brick).sum::<f64>())).collect::<Vec<_>>().into_iter().map(|j| j.join().unwrap()).sum());
+    let multi = t.elapsed().as_secs_f64();
+    eprintln!("one thread {:.2} us a node; {threads} threads {:.2} us a node of wall time ({:.2} per thread) ({one} {all})", single * 1e6 / n, multi * 1e6 / n, multi * 1e6 * threads as f64 / n);
+}
