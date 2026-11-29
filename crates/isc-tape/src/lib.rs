@@ -64,7 +64,7 @@ pub enum Kind {
     Polyhedron(Arc<Polyhedron>),
     /// An extrude's height: |z - h/2| - h/2.
     Slab { h: f64 },
-    /// A 2D shape (a circle, a rectangle, a polygon or edges, as `Shape2`) at
+    /// A 2D shape (a circle, a rectangle, a polygon, edges or an outline, as `Shape2`) at
     /// `map2(lift(p))`, divided by `div2` (and by the shape's `div`).
     Plane { lift: Lift, map2: Affine2, div2: f64, shape: Arc<Shape2> },
 }
@@ -149,6 +149,8 @@ fn same2(a: &Shape2, b: &Shape2) -> bool {
         (Shape2::Rect { half: x }, Shape2::Rect { half: y }) => x.x == y.x && x.y == y.y,
         (Shape2::Polygon(x), Shape2::Polygon(y)) => x.points.len() == y.points.len() && x.points.iter().zip(&y.points).all(|(p, q)| p.x == q.x && p.y == q.y) && x.paths == y.paths,
         (Shape2::Edges(x), Shape2::Edges(y)) => x.edges.len() == y.edges.len() && x.edges.iter().zip(&y.edges).all(|(p, q)| (0..2).all(|i| p[i].x == q[i].x && p[i].y == q[i].y)),
+        // The joints follow from the pieces; the fill rule does not.
+        (Shape2::Outline(x), Shape2::Outline(y)) => x.pieces == y.pieces && x.fill == y.fill,
         _ => false,
     }
 }
@@ -328,7 +330,7 @@ impl Tape {
         let leaf = |t: &mut Tape, shape: Shape2| t.shape(map, div, Kind::Plane { lift, map2, div2, shape: Arc::new(shape) });
         match s {
             Shape2::Empty => self.infinity(true),
-            Shape2::Circle { .. } | Shape2::Rect { .. } | Shape2::Polygon(_) | Shape2::Edges(_) => leaf(self, s.clone()),
+            Shape2::Circle { .. } | Shape2::Rect { .. } | Shape2::Polygon(_) | Shape2::Edges(_) | Shape2::Outline(_) => leaf(self, s.clone()),
             Shape2::Transform(t) => self.plane(&t.child, lift, map, div, then2(&map2, &t.to_child), div2 * t.norm),
             Shape2::Union(u) => {
                 let mut vs = Vec::new();
@@ -408,11 +410,15 @@ mod tests {
     /// farther from zero than that.
     fn agrees(src: &str, n: usize) {
         let s = isc_field::read(src, &isc_field::Options::default()).unwrap().solid;
-        let t = Tape::new(&s);
+        agrees_with(&s, src, n);
+    }
+
+    fn agrees_with(s: &Solid, src: &str, n: usize) {
+        let t = Tape::new(s);
         let bb = s.bounds();
         let scale = bb.size().len().max(bb.min.abs().max(bb.max.abs()).len());
         let tol = scale * 1e-12;
-        let pts = points(&s, n);
+        let pts = points(s, n);
         let worst = pts
             .par_iter()
             .map(|&p| {
@@ -450,6 +456,21 @@ mod tests {
             }",
             200_000,
         );
+    }
+
+    #[test]
+    fn outlines() {
+        agrees_with(&isc_field::outline::specimen_solid(), "the outline specimen", 100_000);
+        // Two copies of one outline are the same shape: an edit that moves neither changes nothing.
+        let (a, b) = (Tape::new(&isc_field::outline::specimen_solid()), Tape::new(&isc_field::outline::specimen_solid()));
+        assert!(matches!(b.changes(&a), Changes::None));
+        // The same pieces under the other fill rule are another shape.
+        let eo = isc_field::outline::specimen()[4].clone();
+        let mut nz = eo.clone();
+        nz.fill = isc_field::solid::Fill::NonZero;
+        let flat = |o: isc_field::solid::Outline| Solid::Extrude { shape: Box::new(Shape2::Outline(Box::new(o))), h: 1.0 };
+        let (a, b) = (Tape::new(&flat(eo)), Tape::new(&flat(nz)));
+        assert!(!matches!(b.changes(&a), Changes::None));
     }
 
     #[test]

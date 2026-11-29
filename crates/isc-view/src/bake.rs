@@ -15,8 +15,11 @@ use crate::cache::WORDS;
 /// shaders; `pack_tape` gives them out).
 pub const MAX_OPS: usize = 64;
 pub const REGS: u32 = 16;
-/// The shader shared by the bake and the caster: the shapes and the interpreter.
-pub const FIELD_WGSL: &str = include_str!("field.wgsl");
+/// The shader shared by the bake and the caster: the shapes and the interpreter, with the
+/// outline functions it calls (`isc_wgsl::OUTLINE_WGSL`).
+pub fn field_wgsl() -> String {
+    format!("{}\n{}", isc_wgsl::OUTLINE_WGSL, include_str!("field.wgsl"))
+}
 /// Bricks in one dispatch, at most.
 pub const BATCH: usize = 16384;
 /// Flags: a node not stored as full air, one not as full material, one marked for the CPU.
@@ -168,7 +171,18 @@ fn pack(tape: &Tape) -> (Vec<ShapeG>, Vec<[f32; 4]>) {
                             g.k[0] = 7;
                             table(e.edges.iter().map(|e| [f(e[0].x), f(e[0].y), f(e[1].x), f(e[1].y)]).collect(), &mut g);
                         }
-                        // The tape makes plane shapes of these four only.
+                        Shape2::Outline(o) => {
+                            // Segments, quadratics, cubics, arcs, then ellipses
+                            // (`isc_wgsl::outline_rows`): how many of the first four in a, of
+                            // ellipses in d.y; d.z 1 for the even-odd rule.
+                            g.k[0] = 8;
+                            let (rows, [nl, nq, nc, na, ne]) = isc_wgsl::outline_rows(o);
+                            g.a = [nl as f32, nq as f32, nc as f32, na as f32];
+                            g.d[1] = ne as f32;
+                            g.d[2] = (o.fill == isc_field::solid::Fill::EvenOdd) as u32 as f32;
+                            table(rows.iter().map(|r| r.map(f)).collect(), &mut g);
+                        }
+                        // The tape makes plane shapes of these five only.
                         _ => g.k[0] = 7,
                     }
                 }
@@ -292,7 +306,7 @@ impl GpuBake {
     /// it draws from), with the model's shapes uploaded.
     pub fn on(device: wgpu::Device, queue: wgpu::Queue, adapter: String, tape: &Tape) -> Result<GpuBake, String> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let code = format!("{FIELD_WGSL}\n{}", include_str!("bake.wgsl"));
+        let code = format!("{}\n{}", field_wgsl(), include_str!("bake.wgsl"));
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bake"), source: wgpu::ShaderSource::Wgsl(code.into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bake"),

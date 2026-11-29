@@ -56,6 +56,9 @@ pub enum Shape2 {
     /// Straight edges filled by the even-odd rule: a polygon's boundary as a set of pieces,
     /// used where a revolve drops the pieces on its axis.
     Edges(Box<Edges>),
+    /// Closed contours of segments and quadratic and cubic Bezier curves filled by the
+    /// nonzero rule: glyph outlines (outline.rs).
+    Outline(Box<Outline>),
     Transform(Box<Transform<Shape2, Affine2>>),
     Union(Box<Union<Shape2, Aabb2>>),
     Intersection(Vec<Shape2>),
@@ -180,6 +183,51 @@ pub struct Edges {
     pub bounds: Aabb2,
 }
 
+/// Closed contours of straight and curved pieces, filled by the nonzero rule (a point is
+/// inside where the contours turn around it a nonzero number of times: glyph outlines) or
+/// the even-odd rule (an odd number of times: DXF, and OpenSCAD's import). Pieces run in
+/// their contour's direction, each starting where the one before it ends, so the contours
+/// need no other record. Build one with `Outline::new` or `Outline::with_fill`, which fill
+/// in `bounds` and `ends`.
+#[derive(Clone, Debug)]
+pub struct Outline {
+    pub pieces: Vec<Piece>,
+    pub bounds: Aabb2,
+    pub fill: Fill,
+    /// Each piece's ends as its contour joins them: a segment's or a Bezier curve's end
+    /// control points; an arc's or an ellipse's computed ends (which its angles give only to
+    /// rounding), or the point of the piece it joins where they agree to that rounding
+    /// (`outline::joints`).
+    pub ends: Vec<[V2; 2]>,
+}
+
+/// Which points an outline's contours fill, from the signed crossings of a ray.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fill {
+    /// Where the crossings do not sum to zero.
+    #[default]
+    NonZero,
+    /// Where their count is odd.
+    EvenOdd,
+}
+
+/// One piece of an outline: a segment, a quadratic or cubic Bezier curve given by its
+/// control points (first and last on the curve), a circular arc, or an elliptical arc.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Piece {
+    Line([V2; 2]),
+    Quad([V2; 3]),
+    Cubic([V2; 4]),
+    /// c + r (cos a, sin a) for a from a0 to a1 (radians): counterclockwise where a1 > a0,
+    /// clockwise where a1 < a0. A sweep of 2 pi (or more) is the full circle, ending where
+    /// it starts.
+    Arc { c: V2, r: f64, a0: f64, a1: f64 },
+    /// c + major cos t + minor sin t for t from t0 to t1, directed as an arc's angles, with
+    /// minor the major axis turned +90 degrees and scaled by ratio (0 < ratio <= 1): DXF's
+    /// ELLIPSE.
+    Ellipse { c: V2, major: V2, ratio: f64, t0: f64, t1: f64 },
+}
+
 #[derive(Clone, Debug)]
 pub struct Revolve {
     /// The shape as written, for writing back out.
@@ -245,6 +293,7 @@ impl Shape2 {
             }
             Shape2::Polygon(poly) => edge_field(p, poly.edges()),
             Shape2::Edges(e) => edge_field(p, e.edges.iter().map(|e| (e[0], e[1]))),
+            Shape2::Outline(o) => o.sd(p),
             Shape2::Transform(t) => t.child.sd(t.to_child.apply(p)) / t.norm,
             Shape2::Union(u) => union2(u, p, f64::INFINITY),
             Shape2::Intersection(kids) => kids.iter().map(|k| k.sd(p)).fold(f64::NEG_INFINITY, f64::max),
@@ -262,6 +311,7 @@ impl Shape2 {
             Shape2::Rect { half } => Aabb2 { min: -*half, max: *half },
             Shape2::Polygon(p) => p.bounds,
             Shape2::Edges(e) => e.bounds,
+            Shape2::Outline(o) => o.bounds,
             Shape2::Transform(t) => t.to_parent.bounds(t.child.bounds()),
             Shape2::Union(u) => u.boxes.iter().fold(Aabb2::EMPTY, |a, &b| a.union(b)),
             Shape2::Intersection(kids) => kids.iter().fold(Aabb2 { min: V2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), max: V2::new(f64::INFINITY, f64::INFINITY) }, |a, k| a.intersect(k.bounds())),
@@ -272,6 +322,8 @@ impl Shape2 {
     pub fn exact(&self) -> bool {
         match self {
             Shape2::Empty | Shape2::Circle { .. } | Shape2::Rect { .. } | Shape2::Polygon(_) | Shape2::Edges(_) => true,
+            // Exact where every piece bounds the fill (`Outline::exact`).
+            Shape2::Outline(o) => o.exact(),
             Shape2::Transform(t) => t.to_parent.is_similarity() && t.child.exact(),
             Shape2::Union(_) | Shape2::Intersection(_) | Shape2::Difference(_) => false,
         }

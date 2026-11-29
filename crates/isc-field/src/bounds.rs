@@ -35,6 +35,8 @@ pub fn support2(s: &Shape2, d: V2) -> (f64, bool) {
         Shape2::Rect { half } => (half.x * d.x.abs() + half.y * d.y.abs(), true),
         Shape2::Polygon(p) => (p.paths.iter().flatten().map(|&i| p.points[i].dot(d)).fold(f64::NEG_INFINITY, f64::max), true),
         Shape2::Edges(e) => (e.edges.iter().flatten().map(|q| q.dot(d)).fold(f64::NEG_INFINITY, f64::max), true),
+        // The curves' own extremes along d, not their control points'.
+        Shape2::Outline(o) => (o.support(d), true),
         Shape2::Transform(t) => {
             let m = t.to_parent.m;
             let dc = V2::new(m[0][0] * d.x + m[1][0] * d.y, m[0][1] * d.x + m[1][1] * d.y);

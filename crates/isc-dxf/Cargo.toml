@@ -1,0 +1,8 @@
+[package]
+name = "isc-dxf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DXF drawings as OpenSCAD's import() reads them, with lines, arcs and elliptical arcs kept exact"
+
+[dependencies]

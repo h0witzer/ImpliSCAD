@@ -3,15 +3,44 @@
 //!
 //! The tree is written out as straight-line code: every node becomes a few `let`
 //! statements with its constants inlined, so the kernel interprets no tape and branches
-//! only inside the polygon and mesh loops. Polygons and meshes are module-scope private
-//! arrays read by a function of their own. The values are the CPU reference's
-//! (`isc_field::Solid::sd`) in single precision; unions evaluate every operand where the
-//! CPU skips the far ones, which gives the same value.
+//! only inside the polygon, outline and mesh loops. Polygons, outlines and meshes are
+//! module-scope private arrays read by a function of their own; an outline's curves are
+//! solved by the fixed-bound functions of `OUTLINE_WGSL`. The values are the CPU
+//! reference's (`isc_field::Solid::sd`) in single precision; unions evaluate every operand
+//! where the CPU skips the far ones, which gives the same value.
 
 use std::fmt::Write;
 
 use isc_field::geom::{Affine, Affine2, V2, V3};
-use isc_field::solid::{Polyhedron, Shape2, Solid};
+use isc_field::solid::{Fill, Outline, Piece, Polyhedron, Shape2, Solid};
+
+/// The functions an outline's field reads (outline.wgsl): the distance to quadratic and
+/// cubic pieces and circular and elliptical arcs, and their signed crossings, in single
+/// precision. Shared with the viewer's interpreter.
+pub const OUTLINE_WGSL: &str = include_str!("outline.wgsl");
+
+/// An outline's pieces as rows of four numbers, grouped by kind so a kernel needs no tag:
+/// each segment one row (a, b), then each quadratic two rows (p0, p1), (p2, 0), then each
+/// cubic two rows (p0, p1), (p2, p3), then each circular arc and then each elliptical arc
+/// four rows (`Piece::conic_rows`, with the ends as the contour joins them); and how many
+/// of each. The order of pieces does not change the field (a min and a sum).
+pub fn outline_rows(o: &Outline) -> (Vec<[f64; 4]>, [usize; 5]) {
+    let mut rows = Vec::new();
+    let mut counts = [0; 5];
+    for (kind, count) in counts.iter_mut().enumerate() {
+        for (q, &ends) in o.pieces.iter().zip(&o.ends) {
+            match (kind, q) {
+                (0, Piece::Line([a, b])) => rows.push([a.x, a.y, b.x, b.y]),
+                (1, Piece::Quad([a, b, c])) => rows.extend([[a.x, a.y, b.x, b.y], [c.x, c.y, 0.0, 0.0]]),
+                (2, Piece::Cubic([a, b, c, d])) => rows.extend([[a.x, a.y, b.x, b.y], [c.x, c.y, d.x, d.y]]),
+                (3, Piece::Arc { .. }) | (4, Piece::Ellipse { .. }) => rows.extend(q.conic_rows(ends).expect("an arc")),
+                _ => continue,
+            }
+            *count += 1;
+        }
+    }
+    (rows, counts)
+}
 
 /// What WGSL reads as the empty set's value: past any distance in a model, finite in f32.
 const FAR: f32 = 1.0e30;
@@ -222,6 +251,11 @@ impl Gen {
                 let fun = self.edges_fn(&e.edges);
                 self.emit("d", format!("{fun}({q})"))
             }
+            Shape2::Outline(o) if o.pieces.is_empty() => self.emit("d", f(f64::INFINITY)),
+            Shape2::Outline(o) => {
+                let fun = self.outline_fn(o);
+                self.emit("d", format!("{fun}({q})"))
+            }
             Shape2::Transform(t) => {
                 let r = self.emit("q", format!("{} * {q} + {}", mat2(&t.to_child), v2(t.to_child.t)));
                 let c = self.shape(&t.child, &r);
@@ -271,6 +305,80 @@ impl Gen {
         fun
     }
 
+    /// An outline's table and the function that reads it: the nearest piece (curves whose
+    /// hull or disc is no nearer than the best so far skipped, as on the CPU) and the
+    /// outline's fill rule.
+    fn outline_fn(&mut self, o: &Outline) -> String {
+        self.tables += 1;
+        let (t, fun) = (format!("ISC_OUTLINE_{}", self.tables), format!("isc_outline_{}", self.tables));
+        let (rows, [nl, nq, nc, na, ne]) = outline_rows(o);
+        let n = rows.len();
+        let items: Vec<String> = rows.iter().map(|r| format!("vec4<f32>({}, {}, {}, {})", f(r[0]), f(r[1]), f(r[2]), f(r[3]))).collect();
+        let mut body = String::new();
+        if nl > 0 {
+            let _ = write!(body, "    for (var i = 0u; i < {nl}u; i++) {{
+        let e = {t}[i];
+        d = min(d, isc_seg2(q, e.xy, e.zw));
+        crossings += isc_line_cross(q, e.xy, e.zw);
+    }}
+");
+        }
+        if nq > 0 {
+            let _ = write!(body, "    for (var i = 0u; i < {nq}u; i++) {{
+        let r0 = {t}[{nl}u + 2u * i];
+        let r1 = {t}[{nl}u + 2u * i + 1u];
+        d = isc_quad_near(q, r0.xy, r0.zw, r1.xy, d);
+        crossings += isc_quad_cross(q, r0.xy, r0.zw, r1.xy);
+    }}
+");
+        }
+        if nc > 0 {
+            let base = nl + 2 * nq;
+            let _ = write!(body, "    for (var i = 0u; i < {nc}u; i++) {{
+        let r0 = {t}[{base}u + 2u * i];
+        let r1 = {t}[{base}u + 2u * i + 1u];
+        d = isc_cubic_near(q, r0.xy, r0.zw, r1.xy, r1.zw, d);
+        crossings += isc_cubic_cross(q, r0.xy, r0.zw, r1.xy, r1.zw);
+    }}
+");
+        }
+        for (count, base, near) in [(na, nl + 2 * nq + 2 * nc, "isc_arc_near"), (ne, nl + 2 * nq + 2 * nc + 4 * na, "isc_ellipse_near")] {
+            if count > 0 {
+                let _ = write!(body, "    for (var i = 0u; i < {count}u; i++) {{
+        let r0 = {t}[{base}u + 4u * i];
+        let r1 = {t}[{base}u + 4u * i + 1u];
+        let r2 = {t}[{base}u + 4u * i + 2u];
+        let r3 = {t}[{base}u + 4u * i + 3u];
+        d = {near}(q, r0, r1, r2, r3, d);
+        crossings += isc_conic_cross(q, r0, r1, r2, r3);
+    }}
+");
+            }
+        }
+        let filled = match o.fill {
+            Fill::NonZero => "crossings != 0",
+            Fill::EvenOdd => "(crossings & 1) != 0",
+        };
+        let _ = write!(
+            self.globals,
+            "
+var<private> {t}: array<vec4<f32>, {n}> = array<vec4<f32>, {n}>(
+    {}
+);
+
+fn {fun}(q: vec2<f32>) -> f32 {{
+    var d = {far};
+    var crossings = 0;
+{body}    return select(d, -d, {filled});
+}}
+",
+            items.join(",
+    "),
+            far = f(f64::INFINITY),
+        );
+        fun
+    }
+
     fn mesh_fn(&mut self, m: &Polyhedron) -> String {
         self.tables += 1;
         let (t, fun, n) = (format!("ISC_TRIS_{}", self.tables), format!("isc_mesh_{}", self.tables), m.tris.len());
@@ -293,6 +401,7 @@ pub fn generate(s: &Solid) -> String {
     let v = g.solid(s, "p");
     let mut out = String::from("// Generated by ImpliSCAD from the field tree. Do not edit.\n");
     out.push_str(PRELUDE);
+    out.push_str(OUTLINE_WGSL);
     out.push_str(&g.globals);
     let _ = write!(out, "\nfn isc_field(p: vec3<f32>) -> f32 {{\n{}    return {v};\n}}\n", g.body);
     out
@@ -323,5 +432,20 @@ mod tests {
         }";
         let m = isc_field::read(src, &isc_field::Options::default()).unwrap();
         validate(&generate(&m.solid));
+    }
+
+    #[test]
+    fn outlines_validate() {
+        // Segments, quadratic and cubic pieces, circular and elliptical arcs, both fill
+        // rules, under a union, a 2D and a 3D transform, an extrusion and a revolve; and an
+        // empty outline.
+        let s = isc_field::outline::specimen_solid();
+        let src = generate(&s);
+        for f in ["isc_quad_near", "isc_cubic_near", "isc_line_cross", "isc_arc_near", "isc_ellipse_near", "isc_conic_cross", "(crossings & 1) != 0", "select(d, -d, crossings != 0)"] {
+            assert!(src.contains(f), "{f}");
+        }
+        validate(&src);
+        let empty = Solid::Extrude { shape: Box::new(Shape2::Outline(Box::new(isc_field::solid::Outline::new(Vec::new())))), h: 1.0 };
+        validate(&generate(&empty));
     }
 }

@@ -19,6 +19,8 @@ struct Host<'a> {
     warnings: &'a mut Vec<String>,
     modules: &'a [Rc<str>],
     specials: &'a dyn Fn(&str) -> Option<Value>,
+    file: &'a Path,
+    cwd: Option<&'a Path>,
 }
 
 impl crate::builtins::Host for Host<'_> {
@@ -34,6 +36,14 @@ impl crate::builtins::Host for Host<'_> {
     fn special(&self, name: &str) -> Option<Value> {
         (self.specials)(name)
     }
+
+    fn file(&self) -> Option<&Path> {
+        (!self.file.as_os_str().is_empty()).then_some(self.file)
+    }
+
+    fn cwd(&self) -> Option<&Path> {
+        self.cwd
+    }
 }
 
 impl Natives for OpenScad {
@@ -41,8 +51,8 @@ impl Natives for OpenScad {
         crate::builtins::is_builtin(name)
     }
 
-    fn call_function(&self, name: &str, args: Args, specials: &dyn Fn(&str) -> Option<Value>, warnings: &mut Vec<String>, modules: &[Rc<str>]) -> Value {
-        let mut host = Host { warnings, modules, specials };
+    fn call_function(&self, name: &str, args: Args, specials: &dyn Fn(&str) -> Option<Value>, warnings: &mut Vec<String>, modules: &[Rc<str>], file: &Path) -> Value {
+        let mut host = Host { warnings, modules, specials, file, cwd: self.cwd.as_deref() };
         crate::builtins::call(name, args, &mut host).unwrap_or(Value::Undef)
     }
 

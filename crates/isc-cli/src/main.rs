@@ -172,7 +172,7 @@ fn run() -> Result<(), String> {
         }
         "field" => {
             let path = a.out()?;
-            std::fs::write(path, isc_field::write::field_file(s, &a.input.display().to_string())).map_err(|e| format!("{}: {e}", path.display()))?;
+            std::fs::write(path, isc_field::write::field_file(s, &a.input.display().to_string())?).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         "wgsl" => {
             let code = isc_wgsl::generate(s);

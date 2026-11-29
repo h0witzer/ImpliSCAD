@@ -464,7 +464,19 @@ precision on the full model, exact zeros by the zero rule (M0).
 - **Twisted and tapered `linear_extrude`**, each with its own Lipschitz bound.
 - **Partial `rotate_extrude`**, intersected with an exact wedge.
 - **`text()`**, glyph outlines as exact 2D fields of their quadratic and cubic pieces.
-- **`import()`**: STL, OBJ and 3MF as polyhedra with a box tree over their triangles, and
+  *Done, 2026-11-28:* `Shape2::Outline` (outline.rs) carries segments, quadratic and cubic
+  Beziers, circular and elliptical arcs under the nonzero or even-odd rule, exact on the CPU
+  (nearest points by monotone root isolation; 1.5e-14 against brute force) and on the GPU
+  (2.7e-5 against the CPU, no sign errors), through every layer. text.rs lays a string out
+  as OpenSCAD does (fonts found as OpenSCAD finds them, shaped by rustybuzz, its scale and
+  rounding reproduced): 66 of 66 oracle cases put every OpenSCAD vertex on the exact curves.
+  Not matched: fonts whose own hinting moves points (Tahoma), and OpenSCAD substituting
+  another font for an unknown one (an error here). Two thresholds want Derek's review under
+  decision 5: an arc end within about 2e-13 of the next piece's start is joined to it, and an
+  angle within 4 ulps of a quarter turn is read as one.
+- **`import()`** *(DXF, STL, OFF and OBJ done, 2026-11-28: the DXF reader is crates/isc-dxf,
+  arcs and ellipses exact, even-odd fill; 52 DXF cases and 36 of 44 mesh files match the
+  oracle, the other 8 failing in both; `dxf_dim()` and `dxf_cross()` match 60 of 60)*: STL, OBJ and 3MF as polyhedra with a box tree over their triangles, and
   STEP through ImplicitCAM's exact evaluator (`solid3::Exact`). No other implicit tool can
   import STEP exactly.
 - **The viewer**: M1's remaining items and M2.

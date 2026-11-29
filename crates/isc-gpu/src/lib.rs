@@ -178,4 +178,67 @@ mod tests {
         assert_eq!(c.sign_errors, 0);
         assert!(c.max_error < c.scale * 1e-5, "max error {} at scale {}", c.max_error, c.scale);
     }
+
+    /// Outlines (segments, quadratic and cubic pieces, the nonzero rule) on the GPU against
+    /// the CPU reference: points through the model, and points on and just off the curves.
+    /// Skips without a GPU.
+    #[test]
+    fn outlines_match_reference() {
+        use isc_field::geom::V2;
+        let s = isc_field::outline::specimen_solid();
+        let k = match Kernel::new(&s) {
+            Ok(k) => k,
+            Err(e) if e.contains("no GPU") => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let c = check(&s, &k, 200_000).unwrap();
+        // The flat outlines (not the turned one) at mid height, on and off their pieces.
+        let mut pts = Vec::new();
+        for (i, o) in isc_field::outline::specimen().iter().enumerate() {
+            if i == 2 {
+                continue;
+            }
+            for q in &o.pieces {
+                for j in 0..=64 {
+                    let t = j as f64 / 64.0;
+                    let (a, b) = (q.at((t - 1e-3).max(0.0)), q.at((t + 1e-3).min(1.0)));
+                    let n = V2::new(a.y - b.y, b.x - a.x);
+                    let n = n * (1.0 / n.len());
+                    for h in [0.0, 1e-4, -1e-4, 1e-2, -1e-2, 0.3, -0.3] {
+                        let p = q.at(t) + n * h;
+                        pts.push(V3::new(p.x, p.y, 2.0));
+                    }
+                }
+            }
+        }
+        let gpu = k.values(&pts).unwrap();
+        let resolve = c.scale * 1e-5;
+        let mut near_error = 0.0f64;
+        for (p, g) in pts.iter().zip(&gpu) {
+            let cpu = s.sd(*p);
+            let g = *g as f64;
+            near_error = near_error.max((g - cpu).abs());
+            if cpu.abs() > resolve {
+                assert_eq!(g < 0.0, cpu < 0.0, "the sign at {p:?}: GPU {g}, CPU {cpu}");
+            }
+        }
+        eprintln!(
+            "outlines on {}: {} points through the model, worst |GPU - CPU| {:e} (scale {}), {} sign errors, GPU {:.3} s, CPU {:.3} s (one thread); {} points on and near the curves, worst {:e}",
+            k.adapter,
+            c.points,
+            c.max_error,
+            c.scale,
+            c.sign_errors,
+            c.gpu_seconds,
+            c.cpu_seconds,
+            pts.len(),
+            near_error
+        );
+        assert_eq!(c.sign_errors, 0);
+        assert!(c.max_error < c.scale * 1e-5, "max error {} at scale {}", c.max_error, c.scale);
+        assert!(near_error < c.scale * 1e-5, "near the curves: max error {near_error} at scale {}", c.scale);
+    }
 }

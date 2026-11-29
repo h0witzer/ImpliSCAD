@@ -21,7 +21,7 @@ certified, and no holes.
 ## Status: v0
 
 ImpliSCAD runs the OpenSCAD language itself: a `.scad` file is evaluated in-process into
-the same tree OpenSCAD's `.csg` export holds (534 of the 541 files in OpenSCAD's test corpus
+the same tree OpenSCAD's `.csg` export holds (535 of the 541 files in OpenSCAD's test corpus
 give OpenSCAD's tree exactly). A `.csg` file is read as it is, and `ISC_EVAL=openscad` has
 OpenSCAD evaluate a `.scad` file instead. From that tree it can:
 
@@ -131,6 +131,7 @@ cargo run --release -p isc-cli -- render tests/fixtures/bracket.csg -o bracket.p
 |---|---|
 | `crates/isc-csg` | The reader for OpenSCAD's `.csg` tree, and its writer |
 | `crates/isc-scad` | The OpenSCAD language: parser, evaluator, builtin functions and modules, ported from OpenSCAD (GPL-2.0-or-later notices in its files) |
+| `crates/isc-dxf` | A DXF reader written fresh (what OpenSCAD's import reads: lines, LWPOLYLINEs, circles, arcs, ellipses, blocks, layers, dimensions), returning exact pieces |
 | `crates/isc-field` | The field tree: exact primitives, transforms, booleans, box trees. This is the CPU reference. |
 | `crates/isc-tape` | The tree as a tape of whole shapes and min, max and negation (M2) |
 | `crates/isc-wgsl` | The tree as straight-line WGSL |

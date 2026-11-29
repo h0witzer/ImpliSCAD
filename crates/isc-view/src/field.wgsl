@@ -17,19 +17,21 @@ struct Shape {
     m1: vec4<f32>,
     m2: vec4<f32>,
     // The kind's numbers: sphere r; cuboid half sides; frustum h, r1, r2; slab h; circle r;
-    // rectangle half sides.
+    // rectangle half sides; how many segments, quadratics, cubics and arcs an outline has.
     a: vec4<f32>,
     // A plane shape's 2D map: rows (m00, m01, t0) and (m10, m11, t1); p0.w its divisor.
     p0: vec4<f32>,
     p1: vec4<f32>,
     // x kind, y lift (0 x y, 1 rho z), z first table entry, w table entries.
     k: vec4<u32>,
-    // x the shape's divisor.
+    // x the shape's divisor; an outline's ellipses in y, and z 1 for the even-odd rule.
     d: vec4<f32>,
 };
 
 @group(0) @binding(4) var<storage, read> shapes: array<Shape>;
-// Polygon edges (a.xy, b.xy) and triangle corners (xyz), by the shapes' table ranges.
+// Polygon edges (a.xy, b.xy), triangle corners (xyz) and outline pieces (a segment one row,
+// a quadratic or cubic two, an arc or ellipse four: isc_wgsl::outline_rows), by the
+// shapes' table ranges.
 @group(0) @binding(5) var<storage, read> tables: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read> tape: array<vec4<u32>>;
 
@@ -83,6 +85,57 @@ fn edges(p: vec2<f32>, first: u32, n: u32) -> f32 {
         }
     }
     return select(d, -d, inside);
+}
+
+// An outline: the distance to the nearest piece, negative where the signed crossings of
+// the ray toward +x do not sum to zero (the nonzero rule), or are odd (`even_odd`). The
+// curve functions are isc_wgsl's (outline.wgsl), put before this shader (bake.rs
+// `field_wgsl`).
+fn outline(p: vec2<f32>, first: u32, nl: u32, nq: u32, nc: u32, na: u32, ne: u32, even_odd: bool) -> f32 {
+    var d = 1.0e30;
+    var crossings = 0;
+    for (var i = 0u; i < nl; i++) {
+        let e = tables[first + i];
+        d = min(d, seg2(p, e.xy, e.zw));
+        crossings += isc_line_cross(p, e.xy, e.zw);
+    }
+    let q = first + nl;
+    for (var i = 0u; i < nq; i++) {
+        let r0 = tables[q + 2u * i];
+        let r1 = tables[q + 2u * i + 1u];
+        d = isc_quad_near(p, r0.xy, r0.zw, r1.xy, d);
+        crossings += isc_quad_cross(p, r0.xy, r0.zw, r1.xy);
+    }
+    let c = q + 2u * nq;
+    for (var i = 0u; i < nc; i++) {
+        let r0 = tables[c + 2u * i];
+        let r1 = tables[c + 2u * i + 1u];
+        d = isc_cubic_near(p, r0.xy, r0.zw, r1.xy, r1.zw, d);
+        crossings += isc_cubic_cross(p, r0.xy, r0.zw, r1.xy, r1.zw);
+    }
+    let a = c + 2u * nc;
+    for (var i = 0u; i < na; i++) {
+        let r0 = tables[a + 4u * i];
+        let r1 = tables[a + 4u * i + 1u];
+        let r2 = tables[a + 4u * i + 2u];
+        let r3 = tables[a + 4u * i + 3u];
+        d = isc_arc_near(p, r0, r1, r2, r3, d);
+        crossings += isc_conic_cross(p, r0, r1, r2, r3);
+    }
+    let e = a + 4u * na;
+    for (var i = 0u; i < ne; i++) {
+        let r0 = tables[e + 4u * i];
+        let r1 = tables[e + 4u * i + 1u];
+        let r2 = tables[e + 4u * i + 2u];
+        let r3 = tables[e + 4u * i + 3u];
+        d = isc_ellipse_near(p, r0, r1, r2, r3, d);
+        crossings += isc_conic_cross(p, r0, r1, r2, r3);
+    }
+    var filled = crossings != 0;
+    if (even_odd) {
+        filled = (crossings & 1) != 0;
+    }
+    return select(d, -d, filled);
 }
 
 fn tri_closest(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
@@ -171,6 +224,8 @@ fn shape_sd(k: u32, p: vec3<f32>) -> f32 {
                 d = length(r) - s.a.x;
             } else if (s.k.x == 6u) {
                 d = rect(r, s.a.xy);
+            } else if (s.k.x == 8u) {
+                d = outline(r, s.k.z, u32(s.a.x), u32(s.a.y), u32(s.a.z), u32(s.a.w), u32(s.d.y), s.d.z > 0.5);
             } else {
                 d = edges(r, s.k.z, s.k.w);
             }

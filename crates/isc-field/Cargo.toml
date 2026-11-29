@@ -7,3 +7,8 @@ description = "The field tree: exact signed distances of OpenSCAD's primitives, 
 
 [dependencies]
 isc-csg.workspace = true
+# import(): DXF drawings, read and joined as OpenSCAD reads them, curves kept exact.
+isc-dxf.workspace = true
+# text(): font parsing and shaping (rustybuzz is a port of HarfBuzz, OpenSCAD's shaper).
+ttf-parser = "0.25.1"
+rustybuzz = "0.20.1"

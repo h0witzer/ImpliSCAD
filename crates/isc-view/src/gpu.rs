@@ -167,7 +167,7 @@ impl Renderer {
             entries: &[slot(0, wgpu::BufferBindingType::Uniform), slot(1, wgpu::BufferBindingType::Uniform), slot(2, storage), slot(3, storage), slot(4, storage), slot(5, storage), slot(6, storage)],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("caster"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-        let code = format!("{}\n{}", crate::bake::FIELD_WGSL, include_str!("caster.wgsl"));
+        let code = format!("{}\n{}", crate::bake::field_wgsl(), include_str!("caster.wgsl"));
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("caster"), source: wgpu::ShaderSource::Wgsl(code.into()) });
         let make = |format: wgpu::TextureFormat, entry: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

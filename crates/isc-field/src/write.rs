@@ -35,28 +35,29 @@ fn matrix2(m: &Affine2) -> Value {
 }
 
 /// Flattens a union's operands into the children of the call that holds them.
-fn operands3(s: &Solid) -> Vec<Call> {
+fn operands3(s: &Solid) -> Result<Vec<Call>, String> {
     match s {
         Solid::Union(u) => u.kids.iter().map(solid).collect(),
-        other => vec![solid(other)],
+        other => Ok(vec![solid(other)?]),
     }
 }
 
-fn operands2(s: &Shape2) -> Vec<Call> {
+fn operands2(s: &Shape2) -> Result<Vec<Call>, String> {
     match s {
         Shape2::Union(u) => u.kids.iter().map(shape).collect(),
-        other => vec![shape(other)],
+        other => Ok(vec![shape(other)?]),
     }
 }
 
-pub fn solid(s: &Solid) -> Call {
-    match s {
+/// The solid as a call, or why it has none (a node OpenSCAD's grammar cannot state).
+pub fn solid(s: &Solid) -> Result<Call, String> {
+    Ok(match s {
         Solid::Empty => call("group", vec![], vec![]),
         Solid::Sphere { r } => call("sphere", vec![("r", n(*r))], vec![]),
         Solid::Cuboid { half } => call("cube", vec![("size", nums(&[2.0 * half.x, 2.0 * half.y, 2.0 * half.z])), ("center", Value::Bool(true))], vec![]),
         Solid::Frustum { h, r1, r2 } => call("cylinder", vec![("h", n(*h)), ("r1", n(*r1)), ("r2", n(*r2)), ("center", Value::Bool(false))], vec![]),
-        Solid::Extrude { shape: s2, h } => call("linear_extrude", vec![("height", n(*h)), ("center", Value::Bool(false))], vec![shape(s2)]),
-        Solid::Revolve(r) => call("rotate_extrude", vec![("angle", n(360.0))], vec![shape(&r.shape)]),
+        Solid::Extrude { shape: s2, h } => call("linear_extrude", vec![("height", n(*h)), ("center", Value::Bool(false))], vec![shape(s2)?]),
+        Solid::Revolve(r) => call("rotate_extrude", vec![("angle", n(360.0))], vec![shape(&r.shape)?]),
         Solid::Polyhedron(m) => call(
             "polyhedron",
             vec![
@@ -65,19 +66,19 @@ pub fn solid(s: &Solid) -> Call {
             ],
             vec![],
         ),
-        Solid::Transform(t) => call("multmatrix", vec![("m", matrix3(&t.to_parent))], vec![solid(&t.child)]),
-        Solid::Union(u) => call("union", vec![], u.kids.iter().map(solid).collect()),
-        Solid::Intersection(k) => call("intersection", vec![], k.iter().map(solid).collect()),
+        Solid::Transform(t) => call("multmatrix", vec![("m", matrix3(&t.to_parent))], vec![solid(&t.child)?]),
+        Solid::Union(u) => call("union", vec![], u.kids.iter().map(solid).collect::<Result<_, _>>()?),
+        Solid::Intersection(k) => call("intersection", vec![], k.iter().map(solid).collect::<Result<_, _>>()?),
         Solid::Difference(d) => {
-            let mut kids = vec![solid(&d.0)];
-            kids.extend(operands3(&d.1));
+            let mut kids = vec![solid(&d.0)?];
+            kids.extend(operands3(&d.1)?);
             call("difference", vec![], kids)
         }
-    }
+    })
 }
 
-pub fn shape(s: &Shape2) -> Call {
-    match s {
+pub fn shape(s: &Shape2) -> Result<Call, String> {
+    Ok(match s {
         Shape2::Empty => call("group", vec![], vec![]),
         Shape2::Circle { r } => call("circle", vec![("r", n(*r))], vec![]),
         Shape2::Rect { half } => call("square", vec![("size", nums(&[2.0 * half.x, 2.0 * half.y])), ("center", Value::Bool(true))], vec![]),
@@ -91,22 +92,28 @@ pub fn shape(s: &Shape2) -> Call {
         ),
         // Edges exist only inside a revolve's field, which writes its shape instead.
         Shape2::Edges(_) => unreachable!("edge sets are never written"),
-        Shape2::Transform(t) => call("multmatrix", vec![("m", matrix2(&t.to_parent))], vec![shape(&t.child)]),
-        Shape2::Union(u) => call("union", vec![], u.kids.iter().map(shape).collect()),
-        Shape2::Intersection(k) => call("intersection", vec![], k.iter().map(shape).collect()),
+        // OpenSCAD's grammar has no curve: a glyph's Bezier pieces could be written only as
+        // a polygon through points sampled on them, which is a different shape, and the
+        // field file must read back to the same field bit for bit. So it is an error.
+        Shape2::Outline(_) => return Err("the field file cannot hold text outlines: OpenSCAD's CSG grammar has no curves, and writing them as polygons would change the shape".into()),
+        Shape2::Transform(t) => call("multmatrix", vec![("m", matrix2(&t.to_parent))], vec![shape(&t.child)?]),
+        Shape2::Union(u) => call("union", vec![], u.kids.iter().map(shape).collect::<Result<_, _>>()?),
+        Shape2::Intersection(k) => call("intersection", vec![], k.iter().map(shape).collect::<Result<_, _>>()?),
         Shape2::Difference(d) => {
-            let mut kids = vec![shape(&d.0)];
-            kids.extend(operands2(&d.1));
+            let mut kids = vec![shape(&d.0)?];
+            kids.extend(operands2(&d.1)?);
             call("difference", vec![], kids)
         }
-    }
+    })
 }
 
-/// The field file's text.
-pub fn field_file(s: &Solid, source: &str) -> String {
-    let mut out = format!("// ImpliSCAD field file v0, lowered from {source}\n// Every circle is exact; $fn has been decided. OpenSCAD opens this file too.\n");
-    out.push_str(&isc_csg::write(&[solid(s)]));
-    out
+/// The field file's text, or why the model has none.
+pub fn field_file(s: &Solid, source: &str) -> Result<String, String> {
+    let mut out = format!("// ImpliSCAD field file v0, lowered from {source}
+// Every circle is exact; $fn has been decided. OpenSCAD opens this file too.
+");
+    out.push_str(&isc_csg::write(&[solid(s)?]));
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -126,11 +133,21 @@ mod tests {
             linear_extrude(height = 2) { difference() { circle(r = 3); square(size = [1, 1]); } }
         }";
         let a = lower(&isc_csg::parse(src).unwrap(), &Options::default()).unwrap().solid;
-        let text = super::field_file(&a, "test");
+        let text = super::field_file(&a, "test").unwrap();
         let b = lower(&isc_csg::parse(&text).unwrap(), &Options::default()).unwrap().solid;
         for i in 0..500 {
             let p = V3::new((i as f64 * 0.731).sin() * 8.0 + 5.0, (i as f64 * 0.377).cos() * 7.0 + 4.0, (i as f64 * 0.191).sin() * 5.0 + 3.0);
             assert_eq!(a.sd(p).to_bits(), b.sd(p).to_bits(), "at {p:?}\n{text}");
         }
+    }
+
+    #[test]
+    fn outlines_are_an_error() {
+        use crate::geom::V2;
+        use crate::solid::{Outline, Piece, Shape2, Solid};
+        let o = Outline::new(vec![Piece::Quad([V2::new(0.0, 0.0), V2::new(1.0, 2.0), V2::new(2.0, 0.0)]), Piece::Line([V2::new(2.0, 0.0), V2::new(0.0, 0.0)])]);
+        let s = Solid::Extrude { shape: Box::new(Shape2::Outline(Box::new(o))), h: 1.0 };
+        let e = super::field_file(&s, "test").unwrap_err();
+        assert!(e.contains("text outlines"), "{e}");
     }
 }

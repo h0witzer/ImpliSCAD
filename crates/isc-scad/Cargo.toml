@@ -7,3 +7,5 @@ description = "The OpenSCAD language, parsed and evaluated into the CSG tree Ope
 
 [dependencies]
 isc-csg = { workspace = true }
+# dxf_dim() and dxf_cross() read their drawing through the DXF reader import() uses.
+isc-dxf = { workspace = true }

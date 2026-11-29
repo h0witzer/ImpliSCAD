@@ -14,7 +14,7 @@ impl Natives for None_ {
     fn is_function(&self, _: &str) -> bool {
         false
     }
-    fn call_function(&self, _: &str, _: Args, _: &dyn Fn(&str) -> Option<Value>, _: &mut Vec<String>, _: &[Rc<str>]) -> Value {
+    fn call_function(&self, _: &str, _: Args, _: &dyn Fn(&str) -> Option<Value>, _: &mut Vec<String>, _: &[Rc<str>], _: &Path) -> Value {
         Value::Undef
     }
     fn module_children(&self, name: &str) -> Option<bool> {

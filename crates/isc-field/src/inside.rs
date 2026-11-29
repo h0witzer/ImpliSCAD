@@ -46,6 +46,7 @@ impl Shape2 {
             Shape2::Rect { half } => box_local(&[p.x.abs() - half.x, p.y.abs() - half.y], &[sgn(p.x), sgn(p.y)]),
             Shape2::Polygon(poly) => polygon_local(p, &poly.edges().collect::<Vec<_>>()),
             Shape2::Edges(e) => polygon_local(p, &e.edges.iter().map(|e| (e[0], e[1])).collect::<Vec<_>>()),
+            Shape2::Outline(o) => crate::outline::local(o, p),
             Shape2::Transform(t) => t.child.local(t.to_child.apply(p)).pull2(&t.to_child),
             Shape2::Union(u) => {
                 let terms: Vec<(f64, Box<dyn Fn() -> Local + '_>)> = u

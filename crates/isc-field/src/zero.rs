@@ -276,6 +276,14 @@ pub fn polygon_local(p: V2, edges: &[(V2, V2)]) -> Local {
             rays.push(a - b);
         }
     }
+    sectors(rays, |mid| parity(p, mid, edges, &incident))
+}
+
+/// The cones about a point on a boundary, from the rays the boundary leaves it along: they
+/// cut the directions around it into sectors, and `inside(m)`, for a direction m strictly
+/// inside a sector, says whether the sector is material. The negative cone is the union of
+/// the inside sectors, the positive cone the union of the others.
+pub fn sectors(mut rays: Vec<V2>, inside: impl Fn(V2) -> bool) -> Local {
     if rays.is_empty() {
         return Local::of_value(0.0);
     }
@@ -303,7 +311,7 @@ pub fn polygon_local(p: V2, edges: &[(V2, V2)]) -> Local {
             // More than half a turn: either side's half plane.
             (-(u1 + u2), Cone::below(V3::new(r1.y, -r1.x, 0.0)).or(Cone::below(V3::new(-r2.y, r2.x, 0.0))))
         };
-        if parity(p, mid, edges, &incident) {
+        if inside(mid) {
             n = n.or(cone);
         } else {
             pos = pos.or(cone);

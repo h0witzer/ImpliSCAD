@@ -1,8 +1,9 @@
 //! OpenSCAD's builtin functions, translated from OpenSCAD's src/core/builtin_functions.cc,
 //! with the helpers they use: src/utils/degree_trig.cc (trigonometry in degrees),
 //! src/geometry/linalg.cc (hash_floating_point, which seeds `rands`),
-//! src/core/CurveDiscretizer.cc (the fragment count `fragments` returns) and the warnings of
-//! src/core/Parameters.cc.
+//! src/core/CurveDiscretizer.cc (the fragment count `fragments` returns), the warnings of
+//! src/core/Parameters.cc, and src/io/dxfdim.cc (`dxf_dim` and `dxf_cross`, which read
+//! their drawing through `isc_dxf`).
 //!
 //! Portions translated from OpenSCAD (www.openscad.org),
 //! Copyright (C) 2009-2011 Clifford Wolf <clifford@clifford.at> and
@@ -17,6 +18,8 @@
 use crate::params::{bind, Arg, Args};
 use crate::value::{Object, Value, MAX_RANGE_STEPS};
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
 
 /// What the builtin functions need from the evaluator.
@@ -27,6 +30,16 @@ pub trait Host {
     /// The special variable `name` (`$fn`, `$fa`, `$fs`, ...) as the caller's dynamic scope
     /// sees it; None where it is not set. Used by `fragments`.
     fn special(&self, name: &str) -> Option<Value>;
+    /// The file the call is written in: `dxf_dim` and `dxf_cross` resolve file names
+    /// against its directory. None: a file in the current directory.
+    fn file(&self) -> Option<&Path> {
+        None
+    }
+    /// The directory OpenSCAD runs in (messages name files relative to it). None: this
+    /// process's current directory.
+    fn cwd(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// The names `call` answers to, as OpenSCAD's register_builtin_functions lists them.
@@ -76,6 +89,8 @@ const NAMES: &[&str] = &[
     "has_key",
     "import",
     "fragments",
+    "dxf_dim",
+    "dxf_cross",
 ];
 
 /// Whether `name` is a builtin function (exactly the names `call` handles).
@@ -172,6 +187,8 @@ pub fn call(name: &str, args: Args, host: &mut dyn Host) -> Option<Value> {
             }
         }
         "fragments" => fragments(args, host),
+        "dxf_dim" => dxf_dim(args, host),
+        "dxf_cross" => dxf_cross(args, host),
         "textmetrics" | "fontmetrics" => {
             host.warn(format!("{name}() is not supported yet (it needs fonts)"));
             Value::Undef
@@ -1128,4 +1145,189 @@ mod tests {
         }
         assert_eq!(m.next(), 4_123_659_995);
     }
+}
+
+// --- src/io/dxfdim.cc
+
+/// The arguments dxf_dim and dxf_cross share, read as Parameters::parse reads them.
+struct DxfArgs {
+    raw: String,
+    path: String,
+    layer: String,
+    origin: (f64, f64),
+    scale: f64,
+    name: String,
+    /// The file's time and size, for the cache key (-1 where it is not a regular file).
+    stamp: (i128, i128),
+}
+
+/// Reads dxf_dim's and dxf_cross's arguments; None (after OpenSCAD's warning) where the
+/// file does not exist.
+fn dxf_args(caller: &str, args: Args, host: &mut dyn Host) -> Option<DxfArgs> {
+    let mut warnings = Vec::new();
+    let bound = bind(args, &[], &["file", "layer", "origin", "scale", "name"], true, &mut warnings);
+    for w in warnings {
+        host.warn(quote_var_warning(w));
+    }
+    let get = |n: &str| bound.iter().find(|(k, _)| &**k == n).map(|(_, v)| v.clone());
+    let dir = host.file().and_then(Path::parent).filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+    let (raw, path) = match get("file") {
+        Some(v) => {
+            let raw = v.to_str();
+            let path = crate::modules::lookup_file(&raw, &dir);
+            (raw, path)
+        }
+        None => (String::new(), String::new()),
+    };
+    let (mut x, mut y) = (0.0, 0.0);
+    if let Some(o) = get("origin") {
+        let mut ok = crate::modules::get_vec2(&o, &mut x, &mut y, false);
+        ok &= x.is_finite() && y.is_finite();
+        if !ok {
+            host.warn(format!("{caller}(..., origin={}) could not be converted", o.to_echo()));
+        }
+    }
+    let text = |v: Option<Value>| match v {
+        Some(Value::Str(s)) => s.to_string(),
+        _ => String::new(),
+    };
+    let layer = text(get("layer"));
+    let name = text(get("name"));
+    let scale = match get("scale") {
+        Some(Value::Num(s)) => s,
+        _ => 1.0,
+    };
+    let p = Path::new(&path);
+    if path.is_empty() || !p.exists() {
+        host.warn(format!("Can't open DXF file '{raw}'!"));
+        return None;
+    }
+    let stamp = match std::fs::metadata(p) {
+        Ok(m) if m.is_file() => (m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(-1, |d| d.as_nanos() as i128), m.len() as i128),
+        _ => (-1, -1),
+    };
+    Some(DxfArgs { raw, path, layer, origin: (x, y), scale, name, stamp })
+}
+
+/// The drawing, read through isc-dxf, its warnings passed on whole (OpenSCAD writes them
+/// without a location).
+fn dxf_read(a: &DxfArgs, host: &mut dyn Host) -> isc_dxf::Drawing {
+    let cwd = host.cwd().map(Path::to_path_buf).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+    let shown = crate::modules::uncomplete(&a.path, &cwd);
+    let opts = isc_dxf::Options { layer: Some(&a.layer), origin: isc_dxf::P2::new(a.origin.0, a.origin.1), scale: a.scale };
+    let d = isc_dxf::read_file(Path::new(&a.path), &shown, &opts).unwrap_or_default();
+    for w in &d.warnings {
+        host.warn(format!("WARNING: {w}"));
+    }
+    d
+}
+
+thread_local! {
+    /// OpenSCAD keeps each answer for the run, by file, arguments, time and size.
+    static DXF_DIM_CACHE: RefCell<HashMap<String, f64>> = RefCell::new(HashMap::new());
+    static DXF_CROSS_CACHE: RefCell<HashMap<String, [f64; 2]>> = RefCell::new(HashMap::new());
+}
+
+fn dxf_dim(args: Args, host: &mut dyn Host) -> Value {
+    let Some(a) = dxf_args("dxf_dim", args, host) else { return Value::Undef };
+    let key = format!("{}|{}|{}|{}|{}|{}|{}|{}", a.path, a.layer, a.name, a.origin.0, a.origin.1, a.scale, a.stamp.0, a.stamp.1);
+    if let Some(v) = DXF_DIM_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return Value::Num(v);
+    }
+    let d = dxf_read(&a, host);
+    let found = |v: f64| {
+        DXF_DIM_CACHE.with(|c| c.borrow_mut().insert(key.clone(), v));
+        Value::Num(v)
+    };
+    for dim in &d.dims {
+        if !a.name.is_empty() && dim.name != a.name {
+            continue;
+        }
+        let c = &dim.coords;
+        match dim.kind & 7 {
+            0 => {
+                // Rotated, horizontal or vertical: the span projected on the angle.
+                let (x, y) = (c[4].x - c[3].x, c[4].y - c[3].y);
+                return found((x * cos_degrees(dim.angle) + y * sin_degrees(dim.angle)).abs());
+            }
+            1 => {
+                // Aligned.
+                let (x, y) = (c[4].x - c[3].x, c[4].y - c[3].y);
+                return found((x * x + y * y).sqrt());
+            }
+            2 => {
+                // Angular (atan2's arguments as dxfdim.cc passes them).
+                let a1 = atan2_degrees(c[0].x - c[5].x, c[0].y - c[5].y);
+                let a2 = atan2_degrees(c[4].x - c[3].x, c[4].y - c[3].y);
+                return found((a1 - a2).abs());
+            }
+            3 | 4 => {
+                // Diameter or radius.
+                let (x, y) = (c[5].x - c[0].x, c[5].y - c[0].y);
+                return found((x * x + y * y).sqrt());
+            }
+            6 => {
+                // Ordinate.
+                return found(if dim.kind & 64 != 0 { c[3].x } else { c[3].y });
+            }
+            _ => {
+                // 5 (angular by three points) and 7.
+                host.warn(format!("Dimension '{}' in '{}', layer '{}' has unsupported type!", a.name, a.raw, a.layer));
+                return Value::Undef;
+            }
+        }
+    }
+    host.warn(format!("Can't find dimension '{}' in '{}', layer '{}'!", a.name, a.raw, a.layer));
+    Value::Undef
+}
+
+/// How many segments OpenSCAD draws a piece with at `$fn = 36` (CurveDiscretizer(36), as
+/// dxfdim.cc reads the drawing): ceil(36 sweep / 360), at least 1; a circle of no radius
+/// is 3, an arc of no radius 1.
+fn dxf_segments(p: &isc_dxf::Piece) -> usize {
+    let n = |r: f64, sweep: f64, fallback: usize| {
+        if r < 1.0 / 1_048_576.0 || !sweep.is_finite() {
+            fallback
+        } else {
+            // Less a hair, so a sweep of exactly 10 degrees, read back from radians, is one.
+            ((36.0 * sweep.abs().to_degrees() / 360.0 - 1e-9).ceil() as usize).max(1)
+        }
+    };
+    match *p {
+        isc_dxf::Piece::Line { .. } => 1,
+        isc_dxf::Piece::Arc { r, a0, a1, .. } => n(r, a1 - a0, if (a1 - a0).abs() >= std::f64::consts::TAU { 3 } else { 1 }),
+        isc_dxf::Piece::Ellipse { major, t0, t1, .. } => n(major.len(), t1 - t0, 1),
+    }
+}
+
+fn dxf_cross(args: Args, host: &mut dyn Host) -> Value {
+    let Some(a) = dxf_args("dxf_cross", args, host) else { return Value::Undef };
+    let key = format!("{}|{}|{}|{}|{}|{}|{}", a.path, a.layer, a.origin.0, a.origin.1, a.scale, a.stamp.0, a.stamp.1);
+    let pair = |[x, y]: [f64; 2]| Value::vec(vec![Value::Num(x), Value::Num(y)]);
+    if let Some(v) = DXF_CROSS_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return pair(v);
+    }
+    let d = dxf_read(&a, host);
+    // The first two paths of two points (one segment each), as lines: where they cross.
+    let mut c = Vec::new();
+    for l in &d.loops {
+        if 1 + l.pieces.iter().map(dxf_segments).sum::<usize>() != 2 {
+            continue;
+        }
+        c.push(l.points[0]);
+        c.push(l.points[1]);
+        if c.len() == 4 {
+            let (x1, y1, x2, y2, x3, y3, x4, y4) = (c[0].x, c[0].y, c[1].x, c[1].y, c[2].x, c[2].y, c[3].x, c[3].y);
+            let dem = (y4 - y3) * (x2 - x1) - (x4 - x3) * (y2 - y1);
+            if dem == 0.0 {
+                break;
+            }
+            let ua = ((x4 - x3) * (y1 - y3) - (y4 - y3) * (x1 - x3)) / dem;
+            let v = [x1 + ua * (x2 - x1), y1 + ua * (y2 - y1)];
+            DXF_CROSS_CACHE.with(|cache| cache.borrow_mut().insert(key.clone(), v));
+            return pair(v);
+        }
+    }
+    host.warn(format!("Can't find cross in '{}', layer '{}'!", a.raw, a.layer));
+    Value::Undef
 }

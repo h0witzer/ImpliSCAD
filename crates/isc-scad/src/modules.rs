@@ -184,7 +184,7 @@ fn get_positive_int(v: &Value, out: &mut u32) -> bool {
 }
 
 /// getVec2: both written, or neither.
-fn get_vec2(v: &Value, x: &mut f64, y: &mut f64, ignore_infinite: bool) -> bool {
+pub(crate) fn get_vec2(v: &Value, x: &mut f64, y: &mut f64, ignore_infinite: bool) -> bool {
     let Some(v) = v.as_vec() else { return false };
     if v.len() != 2 {
         return false;
@@ -361,7 +361,7 @@ fn is_unc(p: &str) -> bool {
 
 /// lookup_file: an absolute path as given; a relative one joined to `parent`; "" where
 /// either is empty.
-fn lookup_file(path: &str, parent: &Path) -> String {
+pub(crate) fn lookup_file(path: &str, parent: &Path) -> String {
     if path.is_empty() {
         return String::new();
     }
@@ -395,7 +395,7 @@ fn weakly_canonical(p: &Path) -> PathBuf {
 
 /// fs_uncomplete: `p` relative to `base` (fs::relative), or `p` where there is no such
 /// path; written with forward slashes (generic_string).
-fn uncomplete(p: &str, base: &Path) -> String {
+pub(crate) fn uncomplete(p: &str, base: &Path) -> String {
     if p.is_empty() {
         return String::new();
     }
@@ -444,7 +444,8 @@ fn cwd(opts: &Options) -> PathBuf {
 
 /// The file's directory, for relative file names.
 fn file_dir(opts: &Options) -> PathBuf {
-    opts.file.as_ref().and_then(|f| f.parent()).map(Path::to_path_buf).or_else(|| std::env::current_dir().ok()).unwrap_or_default()
+    // A file named relative to the current directory has an empty parent: that directory.
+    opts.file.as_ref().and_then(|f| f.parent()).filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf).or_else(|| std::env::current_dir().ok()).unwrap_or_default()
 }
 
 // --- Node construction.

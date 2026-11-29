@@ -63,8 +63,6 @@ const PLANNED: &[(&str, &str)] = &[
     ("minkowski", "v1: Minkowski sums with convex shapes as sweeps; with a sphere it needs the exact distance of a boolean result"),
     ("offset", "v1: 2D offsets need the exact distance of a boolean result"),
     ("projection", "v1"),
-    ("text", "v1: glyph outlines as exact 2D fields"),
-    ("import", "v1: STEP through ImplicitCAM's exact evaluator, meshes as polyhedra"),
     ("surface", "v1: height maps as polyhedra"),
     ("roof", "not planned yet"),
     ("fill", "not planned yet"),
@@ -363,6 +361,25 @@ impl Cx<'_> {
                 }
                 Ok(Lowered::S2(polygon(points, paths)))
             }
+            "text" => {
+                // The font's own curves, laid out as OpenSCAD lays them out (`text.rs`).
+                let laid = crate::text::layout_call(c).map_err(|m| err(c, m))?;
+                for n in &laid.notes {
+                    self.notes.push(format!("line {}: text(): {n}", c.line));
+                }
+                Ok(match laid.outline {
+                    Some(o) => Lowered::S2(Shape2::Outline(Box::new(o))),
+                    None => Lowered::Empty,
+                })
+            }
+            "import" => {
+                // DXF as exact outlines, STL, OFF and OBJ as polyhedra (`import.rs`).
+                Ok(match crate::import::import(c, &mut self.notes).map_err(|m| err(c, m))? {
+                    crate::import::Imported::Empty => Lowered::Empty,
+                    crate::import::Imported::Flat(s) => Lowered::S2(s),
+                    crate::import::Imported::Solid(s) => Lowered::S3(s),
+                })
+            }
             "linear_extrude" => {
                 let h = num(c, "height", 0, Some(100.0))?;
                 let twist = num(c, "twist", usize::MAX, Some(0.0))?;
@@ -573,6 +590,10 @@ pub fn transform2(s: Shape2, m: Affine2) -> Option<Shape2> {
         Shape2::Empty => Shape2::Empty,
         Shape2::Polygon(p) => polygon(p.points.iter().map(|&q| m.apply(q)).collect(), p.paths),
         Shape2::Edges(e) => edges(e.edges.iter().map(|e| [m.apply(e[0]), m.apply(e[1])]).collect()),
+        // Mapped exactly under any map, so the field stays exact (`Piece::map`): Bezier
+        // curves by their control points, an arc as an arc under a similarity and as an
+        // elliptical arc otherwise, an elliptical arc with its axes recomputed.
+        Shape2::Outline(o) => Shape2::Outline(Box::new(o.map(&m))),
         Shape2::Transform(t) => {
             let to_parent = Affine2 {
                 m: [

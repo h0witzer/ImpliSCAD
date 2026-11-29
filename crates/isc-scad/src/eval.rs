@@ -112,8 +112,9 @@ impl Frame {
 pub trait Natives: Sync {
     fn is_function(&self, name: &str) -> bool;
     /// `modules` is the stack of user modules being instantiated, innermost last.
-    /// `specials` reads the caller's special variables ($fn and the like).
-    fn call_function(&self, name: &str, args: Args, specials: &dyn Fn(&str) -> Option<Value>, warnings: &mut Vec<String>, modules: &[Rc<str>]) -> Value;
+    /// `specials` reads the caller's special variables ($fn and the like). `file` is the
+    /// file the call is written in (dxf_dim and dxf_cross resolve against it).
+    fn call_function(&self, name: &str, args: Args, specials: &dyn Fn(&str) -> Option<Value>, warnings: &mut Vec<String>, modules: &[Rc<str>], file: &Path) -> Value;
     /// None: not a geometry module; Some(true): it instantiates its children.
     fn module_children(&self, name: &str) -> Option<bool>;
     #[allow(clippy::too_many_arguments)]
@@ -215,8 +216,9 @@ impl<'n> Evaluator<'n> {
     }
 
     fn warn(&self, loc: Loc, msg: String) {
-        // Deprecation notices are written as they come, without a location.
-        if msg.starts_with("DEPRECATED: ") {
+        // Deprecation notices are written as they come, without a location, and so are
+        // warnings a builtin writes whole (the DXF reader's, which carry none).
+        if msg.starts_with("DEPRECATED: ") || msg.starts_with("WARNING: ") {
             self.warnings.borrow_mut().push(msg);
             return;
         }
@@ -847,7 +849,8 @@ impl<'n> Evaluator<'n> {
                             let mut w = Vec::new();
                             let mods = self.module_names.borrow().clone();
                             let specials = |n: &str| self.special(n);
-                            let v = self.natives.call_function(&name, a, &specials, &mut w, &mods);
+                            let file = self.files.borrow().get(expr.loc.file as usize).cloned().unwrap_or_default();
+                            let v = self.natives.call_function(&name, a, &specials, &mut w, &mods, &file);
                             for m in w {
                                 self.warn(expr.loc, m);
                             }

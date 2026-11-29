@@ -646,7 +646,17 @@ mod tests {
             linear_extrude(height = 2) { difference() { circle(r = 3); square(size = [1, 1]); } }
             polyhedron(points = [[6, 0, 0], [8, 0, 0], [6, 2, 0], [6, 0, 2]], faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]);
         }";
-        let s = isc_field::read(src, &Default::default()).unwrap().solid;
+        gpu_bricks_match(isc_field::read(src, &Default::default()).unwrap().solid, &[-3, -2]);
+    }
+
+    /// The same for outlines: segments, quadratic and cubic pieces under the nonzero rule,
+    /// extruded, through 2D and 3D maps, and revolved.
+    #[test]
+    fn gpu_outline_bricks_are_the_cpu_bricks() {
+        gpu_bricks_match(isc_field::outline::specimen_solid(), &[-1, 0]);
+    }
+
+    fn gpu_bricks_match(s: isc_field::Solid, levels: &[i32]) {
         let gpu = Cache::new(Model::new(s.clone(), crate::source::Read::Gpu));
         if gpu.src.gpu_bake().is_none() {
             eprintln!("skipped: no GPU");
@@ -655,7 +665,7 @@ mod tests {
         let cpu = Cache::new(Model::new(s, crate::source::Read::Cpu));
         let b = cpu.bounds();
         let scale = b.size().len().max(b.min.abs().max(b.max.abs()).len());
-        for e in [-3, -2] {
+        for &e in levels {
             let (lo, nb, _) = place(b, 2f64.powi(e), b.center(), LEVEL_BRICKS);
             let ((g, rep), (c, _)) = (gpu.level(e, lo, nb), cpu.level(e, lo, nb));
             assert!(rep.bricks_gpu > 0);
