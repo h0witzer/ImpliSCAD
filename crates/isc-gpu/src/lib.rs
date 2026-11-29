@@ -14,6 +14,8 @@ pub struct Kernel {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
+    /// The hulls' rows (binding 2), if the model has any.
+    table: Option<wgpu::Buffer>,
     pub adapter: String,
 }
 
@@ -35,7 +37,22 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 impl Kernel {
     /// Compiles the model's kernel, or says why there is no GPU to run it on.
     pub fn new(s: &Solid) -> Result<Kernel, String> {
-        let code = format!("{}{ENTRY}", isc_wgsl::generate(s));
+        let (code, rows) = isc_wgsl::generate_with_table(s);
+        if !rows.is_empty() {
+            return Err("this model has hull(), whose GPU search is not fit to run yet (it can keep a GPU busy long enough for the display driver to reset it); its field is exact on the CPU".into());
+        }
+        Kernel::compile(code, rows)
+    }
+
+    /// The kernel even for a model with hulls (`HULL_WGSL`'s search, which is slow and loose
+    /// in single precision): for measuring it, in small batches.
+    pub fn with_hulls(s: &Solid) -> Result<Kernel, String> {
+        let (code, rows) = isc_wgsl::generate_with_table(s);
+        Kernel::compile(code, rows)
+    }
+
+    fn compile(code: String, rows: Vec<[f32; 4]>) -> Result<Kernel, String> {
+        let code = format!("{code}{ENTRY}");
         pollster::block_on(async {
             let mut found = None;
             for backends in [wgpu::Backends::VULKAN, wgpu::Backends::all()] {
@@ -59,7 +76,9 @@ impl Kernel {
             if let Some(e) = scope.pop().await {
                 return Err(format!("the field kernel: {e}"));
             }
-            Ok(Kernel { device, queue, pipeline, adapter: format!("{} ({:?})", info.name, info.backend) })
+            use wgpu::util::DeviceExt;
+            let table = (!rows.is_empty()).then(|| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("hull rows"), contents: bytemuck::cast_slice(&rows), usage: wgpu::BufferUsages::STORAGE }));
+            Ok(Kernel { device, queue, pipeline, table, adapter: format!("{} ({:?})", info.name, info.backend) })
         })
     }
 
@@ -75,11 +94,11 @@ impl Kernel {
             let size = (chunk.len() * 4) as u64;
             let obuf = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("values"), size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
             let rbuf = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("read"), size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-            let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("isc_field"),
-                layout: &layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: pbuf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: obuf.as_entire_binding() }],
-            });
+            let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: pbuf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: obuf.as_entire_binding() }];
+            if let Some(t) = &self.table {
+                entries.push(wgpu::BindGroupEntry { binding: 2, resource: t.as_entire_binding() });
+            }
+            let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("isc_field"), layout: &layout, entries: &entries });
             let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("isc_field") });
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("isc_field"), timestamp_writes: None });
@@ -227,6 +246,89 @@ mod tests {
         assert_eq!(c.sign_errors, 0);
         assert!(c.max_error < c.scale * 1e-5, "max error {} at scale {}", c.max_error, c.scale);
         assert!(near_error < c.scale * 1e-5, "along lines: max error {near_error} at scale {}", c.scale);
+    }
+
+    /// Hulls of every kind of piece on the GPU against the CPU reference: points through the
+    /// model and along lines through it, in small timed batches. Ignored: the search as
+    /// written spills on an integrated GPU (2.4 ms a point measured) and in single precision
+    /// cannot close its bracket to 1e-5 of the size everywhere (inside points read 0), so it
+    /// does not pass yet; batches stay small because a long dispatch resets the display
+    /// driver.
+    #[test]
+    #[ignore = "the GPU hull search is a correctness port, not yet fast or tight enough"]
+    fn hulls_match_reference() {
+        let s = isc_field::hull::specimen_solid();
+        let k = match Kernel::with_hulls(&s) {
+            Ok(k) => k,
+            Err(e) if e.contains("no GPU") => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        // Small dispatches only: a 64-point probe first, then batches sized from its rate to
+        // about 30 ms, stopping at once if one runs long (a display driver resets a GPU kept
+        // busy for about two seconds).
+        let b = s.bounds();
+        let scale = 0.5 * b.size().len();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let grow = b.size() * 0.1;
+        let (lo, size) = (b.min - grow, b.size() + grow * 2.0);
+        let mut pts: Vec<V3> = (0..4000).map(|_| lo + V3::new(next() * size.x, next() * size.y, next() * size.z)).collect();
+        for _ in 0..40 {
+            let a = lo + V3::new(next() * size.x, next() * size.y, next() * size.z);
+            let e = lo + V3::new(next() * size.x, next() * size.y, next() * size.z);
+            pts.extend((0..100).map(|i| a + (e - a) * (i as f64 / 100.0)));
+        }
+        // One point first: the driver may build the pipeline on its first dispatch.
+        let t = std::time::Instant::now();
+        k.values(&pts[..1]).unwrap();
+        eprintln!("first dispatch (1 point): {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        let t = std::time::Instant::now();
+        let mut gpu = k.values(&pts[..64]).unwrap();
+        let probe = t.elapsed().as_secs_f64();
+        let batch = ((0.03 / (probe / 64.0)) as usize).clamp(64, 4096);
+        eprintln!("hulls on {}: 64 points in {:.1} ms; batches of {batch}", k.adapter, probe * 1e3);
+        assert!(probe < 0.3, "the probe took {probe} s");
+        let mut longest = probe;
+        let t = std::time::Instant::now();
+        for chunk in pts[64..].chunks(batch) {
+            let t0 = std::time::Instant::now();
+            gpu.extend(k.values(chunk).unwrap());
+            longest = longest.max(t0.elapsed().as_secs_f64());
+            assert!(longest < 0.3, "a batch of {} took {longest} s", chunk.len());
+        }
+        let gpu_seconds = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let cpu: Vec<f64> = pts.iter().map(|&p| s.sd(p)).collect();
+        let cpu_seconds = t.elapsed().as_secs_f64();
+        let resolve = scale * 1e-5;
+        let (mut worst, mut signs, mut over) = (0.0f64, 0, 0);
+        for ((p, g), c) in pts.iter().zip(&gpu).zip(&cpu) {
+            let g = *g as f64;
+            let e = (g - c).abs();
+            worst = worst.max(e);
+            over += (e > resolve) as usize;
+            if c.abs() > resolve && (g < 0.0) != (*c < 0.0) {
+                signs += 1;
+                eprintln!("sign at {p:?}: GPU {g}, CPU {c}");
+            }
+        }
+        eprintln!(
+            "{} points: worst |GPU - CPU| {worst:e} (scale {scale}), {over} past 1e-5 of the scale, {signs} sign errors; GPU {:.3} s (longest batch {:.1} ms), CPU {:.3} s (one thread)",
+            pts.len(),
+            gpu_seconds,
+            longest * 1e3,
+            cpu_seconds
+        );
+        assert_eq!(signs, 0);
+        assert!(worst < scale * 1e-5, "max error {worst} at scale {scale}");
     }
 
     /// Springs and helical sweeps on the GPU against the CPU reference: points through the

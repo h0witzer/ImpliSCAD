@@ -47,6 +47,7 @@ impl Shape2 {
             Shape2::Polygon(poly) => polygon_local(p, &poly.edges().collect::<Vec<_>>()),
             Shape2::Edges(e) => polygon_local(p, &e.edges.iter().map(|e| (e[0], e[1])).collect::<Vec<_>>()),
             Shape2::Outline(o) => crate::outline::local(o, p),
+            Shape2::Hull(h) => Local::surface(h.convex.normal(V3::new(p.x, p.y, 0.0))),
             Shape2::Transform(t) => t.child.local(t.to_child.apply(p)).pull2(&t.to_child),
             Shape2::Union(u) => {
                 let terms: Vec<(f64, Box<dyn Fn() -> Local + '_>)> = u
@@ -111,6 +112,9 @@ impl Solid {
                     Feature::Face | Feature::Edge(..) | Feature::Vertex(_) => Local::surface(m.surface_normal(t, f)),
                 }
             }
+            // A convex set near a point of its surface: the plane through its normal there
+            // (first order at a corner, as a mesh's pseudo-normal).
+            Solid::Hull(h) => Local::surface(h.convex.normal(p)),
             Solid::Transform(t) => t.child.local(t.to_child.apply(p)).pull3(&t.to_child),
             Solid::Union(u) => {
                 // The union reads zero here, so only terms at zero tie, and a term is never

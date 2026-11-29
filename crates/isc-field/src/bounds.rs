@@ -37,6 +37,7 @@ pub fn support2(s: &Shape2, d: V2) -> (f64, bool) {
         Shape2::Edges(e) => (e.edges.iter().flatten().map(|q| q.dot(d)).fold(f64::NEG_INFINITY, f64::max), true),
         // The curves' own extremes along d, not their control points'.
         Shape2::Outline(o) => (o.support(d), true),
+        Shape2::Hull(h) => (h.convex.reach(V3::new(d.x, d.y, 0.0)), true),
         Shape2::Transform(t) => {
             let m = t.to_parent.m;
             let dc = V2::new(m[0][0] * d.x + m[1][0] * d.y, m[0][1] * d.x + m[1][1] * d.y);
@@ -76,6 +77,7 @@ pub fn support(s: &Solid, d: V3) -> (f64, bool) {
         Solid::Spring(s) => (s.support_local(crate::helix::frame_dir(&s.frame, d)), true),
         // Exact along the axis and across it, an upper bound otherwise (helix.rs).
         Solid::Helix(h) => h.support_local(crate::helix::frame_dir(&h.frame, d)),
+        Solid::Hull(h) => (h.convex.reach(d), true),
         Solid::Polyhedron(m) => (m.tris.iter().flatten().map(|&i| m.points[i as usize].dot(d)).fold(f64::NEG_INFINITY, f64::max), true),
         Solid::Transform(t) => {
             let m = t.to_parent.m;

@@ -8,6 +8,7 @@
 //! - `sweep`: twisted and scaled extrusions (a bound) and partial revolves (exact).
 //! - `helix`: springs (a round wire along a helix: exact) and helical sweeps of a profile
 //!   (a bound), ImpliSCAD's own.
+//! - `hull`: `hull()` as the exact distance of a convex set read by its support points.
 //! - `lower`: from `isc_csg` calls to the tree.
 //! - `import`: `import()`'s files (DXF as outlines, STL, OFF and OBJ as polyhedra).
 //! - `write`: the tree back to canonical CSG text, the field file.
@@ -15,6 +16,7 @@
 pub mod bounds;
 pub mod geom;
 pub mod helix;
+pub mod hull;
 pub mod import;
 pub mod inside;
 pub mod lower;

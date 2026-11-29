@@ -436,6 +436,21 @@ impl Conic {
         }
     }
 
+    /// The point `reach` measures: the farthest point along d.
+    fn extreme(&self, d: V2) -> V2 {
+        let (a, b) = (self.point(self.s), self.point(self.e));
+        let mut best = if a.dot(d) >= b.dot(d) { a } else { b };
+        let w = V2::new(self.u.dot(d), self.v.dot(d));
+        if w != ZERO && self.holds(w) {
+            let l = w.len();
+            let q = self.point(V2::new(w.x / l, w.y / l));
+            if q.dot(d) > best.dot(d) {
+                best = q;
+            }
+        }
+        best
+    }
+
     /// The signed crossings of the ray from p toward +x, from the ends as the contour joins
     /// them, by the rule `Piece::crossings` states.
     fn crossings(&self, ends: [V2; 2], p: V2, eq_above: bool, skip: &[f64]) -> i32 {
@@ -697,6 +712,32 @@ impl Piece {
             r = r.max(poly(&s[..n], t));
         }
         r
+    }
+
+    /// The point `reach` measures: the curve's farthest point along d (the first of
+    /// several that tie).
+    pub fn extreme(&self, d: V2) -> V2 {
+        if let Some(k) = self.conic() {
+            return k.extreme(d);
+        }
+        let (a, b) = (self.start(), self.end());
+        let mut best = if a.dot(d) >= b.dot(d) { a } else { b };
+        if let Piece::Line(_) = self {
+            return best;
+        }
+        let (c, n) = self.power(ZERO);
+        let mut s = [0.0; 4];
+        for i in 0..n {
+            s[i] = c[i].dot(d);
+        }
+        let (ds, dn) = derivative(&s[..n]);
+        for &t in roots01(&ds[..dn]).all() {
+            let q = c[..n].iter().rev().fold(ZERO, |v, &x| v * t + x);
+            if q.dot(d) > best.dot(d) {
+                best = q;
+            }
+        }
+        best
     }
 
     /// The curve's own box, from its extremes in x and y (not its control points').
@@ -999,6 +1040,19 @@ impl Outline {
     /// How far the outline reaches along d, exactly.
     pub fn support(&self, d: V2) -> f64 {
         self.pieces.iter().map(|q| q.reach(d)).fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// The outline's farthest point along d (`support`'s point).
+    pub fn extreme(&self, d: V2) -> V2 {
+        let mut best = (f64::NEG_INFINITY, ZERO);
+        for q in &self.pieces {
+            let x = q.extreme(d);
+            let v = x.dot(d);
+            if v > best.0 {
+                best = (v, x);
+            }
+        }
+        best.1
     }
 
     /// Whether the field is the exact distance: certified when no two pieces meet except

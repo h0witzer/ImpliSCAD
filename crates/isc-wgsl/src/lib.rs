@@ -12,6 +12,7 @@
 use std::fmt::Write;
 
 use isc_field::geom::{Affine, Affine2, V2, V3};
+use isc_field::hull::{Convex, PartKind, Plane};
 use isc_field::solid::{Fill, HelixSweep, Outline, Piece, Polyhedron, Shape2, Solid};
 
 /// The functions an outline's field reads (outline.wgsl): the distance to quadratic and
@@ -24,6 +25,88 @@ pub const OUTLINE_WGSL: &str = include_str!("outline.wgsl");
 /// helical sweep's frame, ends and finish, in single precision. Shared with the viewer's
 /// interpreter.
 pub const SWEEP_WGSL: &str = include_str!("sweep.wgsl");
+
+/// The functions a hull's field reads (hull.wgsl): its pieces' support, and the branch and
+/// bound over directions with its ceilings, in single precision. A port of the CPU's search
+/// that validates but is not yet fit to run at scale: it reads its pieces from rows rather
+/// than constants the compiler can fold, and its patch stack and tie tables spill out of
+/// registers (2.4 ms a point on an integrated GPU), and single precision cannot close its
+/// bracket to the tolerance everywhere. The viewer does not use it. It reads the pieces' rows
+/// (`hull_rows`) through `fn isc_hull_row(i: u32) -> vec4<f32>`, which the module including
+/// it defines. Shared with the viewer's interpreter.
+pub const HULL_WGSL: &str = include_str!("hull.wgsl");
+
+/// A plane piece of a hull as hull.wgsl reads it: its kind (0 circle, 1 rectangle, 2 points,
+/// 3 outline), its numbers, and its points (x, y) or outline pieces (three rows each: kind
+/// 0 segment, 1 quadratic, 2 cubic or 3 arc, with an arc's start and sweep; then the control
+/// points, or an arc's center and axes).
+fn plane_rows(pl: &Plane) -> (u32, [f64; 4], Vec<[f64; 4]>) {
+    match pl {
+        Plane::Circle { r } => (0, [*r, 0.0, 0.0, 0.0], Vec::new()),
+        Plane::Rect { half } => (1, [half.x, half.y, 0.0, 0.0], Vec::new()),
+        Plane::Points(pts) => (2, [0.0; 4], pts.iter().map(|q| [q.x, q.y, 0.0, 0.0]).collect()),
+        Plane::Outline(o) => {
+            let tau = std::f64::consts::TAU;
+            let sweep = |a: f64| if a.abs() >= tau { tau.copysign(a) } else { a };
+            let mut rows = Vec::new();
+            for q in &o.pieces {
+                rows.extend(match *q {
+                    Piece::Line([a, b]) => [[0.0; 4], [a.x, a.y, b.x, b.y], [0.0; 4]],
+                    Piece::Quad([a, b, c]) => [[1.0, 0.0, 0.0, 0.0], [a.x, a.y, b.x, b.y], [c.x, c.y, 0.0, 0.0]],
+                    Piece::Cubic([a, b, c, d]) => [[2.0, 0.0, 0.0, 0.0], [a.x, a.y, b.x, b.y], [c.x, c.y, d.x, d.y]],
+                    Piece::Arc { c, r, a0, a1 } => [[3.0, a0, sweep(a1 - a0), 0.0], [c.x, c.y, r, 0.0], [0.0, r, 0.0, 0.0]],
+                    Piece::Ellipse { c, major, ratio, t0, t1 } => [[3.0, t0, sweep(t1 - t0), 0.0], [c.x, c.y, major.x, major.y], [-major.y * ratio, major.x * ratio, 0.0, 0.0]],
+                });
+            }
+            (3, [0.0; 4], rows)
+        }
+    }
+}
+
+/// A hull's pieces as rows of four numbers (hull.wgsl `isc_hull_part`): for each piece a
+/// header (kind, rows after the first nine), its map's rows (the linear part and the
+/// translation), its numbers (sphere r; cuboid half sides; frustum h, r1, r2; a plane
+/// piece's), a revolve's 2D map's rows (m00, m01, t0) and (m10, m11, t1), its wedge's
+/// directions and then (whether it has one, whether it is reflex), and its points or outline
+/// pieces. Kinds: 0 sphere, 1 cuboid, 2 frustum, 3 points, 4 + a plane piece's kind laid
+/// flat, 8 + it revolved.
+pub fn hull_rows(c: &Convex) -> Vec<[f64; 4]> {
+    let mut rows = Vec::new();
+    for part in &c.parts {
+        let none2 = Affine2 { m: [[1.0, 0.0], [0.0, 1.0]], t: V2::new(0.0, 0.0) };
+        let (kind, a, map2, wedge, extra) = match &part.kind {
+            PartKind::Sphere { r } => (0, [*r, 0.0, 0.0, 0.0], none2, None, Vec::new()),
+            PartKind::Cuboid { half } => (1, [half.x, half.y, half.z, 0.0], none2, None, Vec::new()),
+            PartKind::Frustum { h, r1, r2 } => (2, [*h, *r1, *r2, 0.0], none2, None, Vec::new()),
+            PartKind::Points(pts) => (3, [0.0; 4], none2, None, pts.iter().map(|q| [q.x, q.y, q.z, 0.0]).collect()),
+            PartKind::Flat(pl) => {
+                let (k, a, extra) = plane_rows(pl);
+                (4 + k, a, none2, None, extra)
+            }
+            PartKind::Revolve { map2, plane, wedge } => {
+                let (k, a, extra) = plane_rows(plane);
+                (8 + k, a, *map2, *wedge, extra)
+            }
+        };
+        let m = &part.map;
+        rows.push([kind as f64, extra.len() as f64, 0.0, 0.0]);
+        for r in 0..3 {
+            rows.push([m.m[r][0], m.m[r][1], m.m[r][2], [m.t.x, m.t.y, m.t.z][r]]);
+        }
+        rows.push(a);
+        rows.push([map2.m[0][0], map2.m[0][1], map2.t.x, 0.0]);
+        rows.push([map2.m[1][0], map2.m[1][1], map2.t.y, 0.0]);
+        match wedge {
+            Some(w) => {
+                rows.push([w.lo.x, w.lo.y, w.hi.x, w.hi.y]);
+                rows.push([1.0, w.reflex as u32 as f64, 0.0, 0.0]);
+            }
+            None => rows.extend([[0.0; 4], [0.0; 4]]),
+        }
+        rows.extend(extra);
+    }
+    rows
+}
 
 /// An outline's pieces as rows of four numbers, grouped by kind so a kernel needs no tag:
 /// each segment one row (a, b), then each quadratic two rows (p0, p1), (p2, 0), then each
@@ -174,6 +257,8 @@ struct Gen {
     body: String,
     next: usize,
     tables: usize,
+    /// Every hull's rows, one table (`isc_hull_row` reads it).
+    hull_rows: Vec<[f64; 4]>,
 }
 
 impl Gen {
@@ -188,8 +273,17 @@ impl Gen {
         v
     }
 
+    /// A hull's field at the point (3D, or a 2D hull's point with z 0), its rows added to the
+    /// table.
+    fn hull(&mut self, c: &Convex, p: &str) -> String {
+        let first = self.hull_rows.len();
+        self.hull_rows.extend(hull_rows(c));
+        self.emit("v", format!("isc_hull({p}, {first}u, {}u, {}, {})", c.parts.len(), f(c.scale), c.planar))
+    }
+
     fn solid(&mut self, s: &Solid, p: &str) -> String {
         match s {
+            Solid::Hull(h) => self.hull(&h.convex, p),
             Solid::Empty => self.emit("v", f(f64::INFINITY)),
             Solid::Sphere { r } => self.emit("v", format!("length({p}) - {}", f(*r))),
             Solid::Cuboid { half } => self.emit("v", format!("isc_box({p}, {})", v3(*half))),
@@ -274,6 +368,10 @@ impl Gen {
 
     fn shape(&mut self, s: &Shape2, q: &str) -> String {
         match s {
+            Shape2::Hull(h) => {
+                let p = self.emit("p", format!("vec3<f32>({q}, 0.0)"));
+                self.hull(&h.convex, &p)
+            }
             Shape2::Empty => self.emit("d", f(f64::INFINITY)),
             Shape2::Circle { r } => self.emit("d", format!("length({q}) - {}", f(*r))),
             Shape2::Rect { half } => self.emit("d", format!("isc_rect({q}, {})", v2(*half))),
@@ -504,15 +602,30 @@ fn {fun}(q: vec2<f32>) -> f32 {{
 
 /// The model's WGSL module: the prelude, its tables, and `isc_field`.
 pub fn generate(s: &Solid) -> String {
-    let mut g = Gen { globals: String::new(), body: String::new(), next: 0, tables: 0 };
+    generate_with_table(s).0
+}
+
+/// The model's WGSL module and its hulls' rows (`hull_rows`), which the module reads from a
+/// storage buffer at `@group(0) @binding(2)` (`isc_hull_table`) when there are any: an
+/// array in the module itself, indexed at run time, is copied whole into each invocation's
+/// memory on some drivers, which made a hull's thousands of row reads take seconds.
+pub fn generate_with_table(s: &Solid) -> (String, Vec<[f32; 4]>) {
+    let mut g = Gen { globals: String::new(), body: String::new(), next: 0, tables: 0, hull_rows: Vec::new() };
     let v = g.solid(s, "p");
     let mut out = String::from("// Generated by ImpliSCAD from the field tree. Do not edit.\n");
     out.push_str(PRELUDE);
     out.push_str(OUTLINE_WGSL);
     out.push_str(SWEEP_WGSL);
+    out.push_str(HULL_WGSL);
+    let rows: Vec<[f32; 4]> = g.hull_rows.iter().map(|r| r.map(|x| x as f32)).collect();
+    if rows.is_empty() {
+        out.push_str("\nfn isc_hull_row(i: u32) -> vec4<f32> {\n    return vec4<f32>(0.0);\n}\n");
+    } else {
+        out.push_str("\n// The hulls' rows (isc_wgsl::hull_rows), bound by the caller.\n@group(0) @binding(2) var<storage, read> isc_hull_table: array<vec4<f32>>;\n\nfn isc_hull_row(i: u32) -> vec4<f32> {\n    return isc_hull_table[i];\n}\n");
+    }
     out.push_str(&g.globals);
     let _ = write!(out, "\nfn isc_field(p: vec3<f32>) -> f32 {{\n{}    return {v};\n}}\n", g.body);
-    out
+    (out, rows)
 }
 
 
@@ -564,6 +677,22 @@ mod tests {
         let profile = isc_field::read("linear_extrude(height = 1) union() { square(size = [1, 1]); circle(r = 0.4); }", &isc_field::Options::default()).unwrap().solid;
         let Solid::Extrude { shape, .. } = profile else { panic!() };
         validate(&generate(&isc_field::helix::helix_sweep(*shape, 2.0, 1.5, 10.0, 500.0, true).unwrap()));
+    }
+
+    #[test]
+    fn hulls_validate() {
+        // Every kind of piece: spheres, boxes, cones, meshes, polygons, circles and outlines
+        // laid flat and revolved through a wedge, and a 2D hull extruded.
+        let s = isc_field::hull::specimen_solid();
+        let src = generate(&s);
+        assert!(src.contains("isc_hull(p"), "a solid hull");
+        assert!(src.contains(", true)"), "a 2D hull");
+        validate(&src);
+        // The rows go to a buffer; with no hull there is none, and no binding.
+        assert!(!generate_with_table(&s).1.is_empty());
+        let none = generate_with_table(&isc_field::read("cube(size = 1);", &isc_field::Options::default()).unwrap().solid);
+        assert!(none.1.is_empty() && !none.0.contains("@binding(2)"));
+        validate(&none.0);
     }
 
     #[test]

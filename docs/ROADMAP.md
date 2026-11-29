@@ -456,7 +456,27 @@ precision on the full model, exact zeros by the zero rule (M0).
   high `$fn`. Report each module that is unsupported or disagrees. This needs an OpenSCAD
   binary on the test machine (none is installed yet).
 - **`hull()`** of convex children by support functions, the same method as ImplicitCAM's
-  tool solids. Hulls of non-convex children hull their convex hulls.
+  tool solids. Hulls of non-convex children hull their convex hulls. *Done on the CPU,
+  2026-11-29* (`Solid::Hull`, `Shape2::Hull`, hull.rs): the hull is the intersection of its
+  supporting half-spaces, so its field is sd(p) = max over unit n of n . p - h(n), exact
+  inside and outside, with h the largest of the children's supports. Children are read only
+  as convex pieces with exact support points (primitives, mesh and polygon vertices, plane
+  shapes laid flat or revolved through a wedge, outlines by their curves' extremes, scaled
+  extrusions by their two ends, nested hulls); an intersection, a difference, a twist or a
+  helix inside a hull is refused. The max is a certified branch and bound over patches of
+  directions (the circle's arcs for a 2D hull): a patch's ceiling is the exact maximum over
+  it of the min of the half-space fields of the support points found at its center and
+  corners, solved in the cube face's own coordinates, with rounding allowances where the min
+  changes operand. Closed forms (spheres at a box's corners, a capsule, a rounded plate, a
+  cube from its corners, a rounded rectangle) agree to 5e-12 of the hull's size, always on
+  the safe side; about 0.5 ms a point on one CPU thread. Nothing of the hull's surface is
+  built: a per-query expanding polytope (EPA) was tried first and removed, as tessellation.
+  **The viewer refuses hulls for now.** A WGSL port of the search (hull.wgsl) validates but
+  spills on an integrated GPU (2.4 ms a point, long enough per batch to reset the display
+  driver) and single precision cannot close its bracket everywhere. Next: hull bricks baked
+  on the CPU, the caster reading them from the cache with no search per pixel; a GPU search
+  only if rebuilt as per-hull straight-line code with constants the compiler can fold and
+  state that fits in registers, measured in small batches.
 - **`minkowski()`** with a convex operand, as a sweep. A sphere operand needs the exact
   distance of a boolean result, which is the open problem below.
 - **`offset()`** in 2D: exact for single primitives and polygons (the polygon's offset is

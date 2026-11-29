@@ -265,6 +265,11 @@ fn reach_under(s: &Shape2, m: &Affine2) -> f64 {
         Shape2::Polygon(p) => p.paths.iter().flatten().map(|&i| m.apply(p.points[i]).len()).fold(0.0, f64::max),
         Shape2::Edges(e) => e.edges.iter().flatten().map(|&q| m.apply(q).len()).fold(0.0, f64::max),
         Shape2::Outline(o) => o.pieces.iter().map(|q| piece_reach(q, m)).fold(0.0, f64::max),
+        // Within its box.
+        Shape2::Hull(h) => {
+            let b = h.bounds2();
+            [V2::new(b.min.x, b.min.y), V2::new(b.max.x, b.min.y), V2::new(b.max.x, b.max.y), V2::new(b.min.x, b.max.y)].iter().map(|&c| m.apply(c).len()).fold(0.0, f64::max)
+        }
         Shape2::Transform(t) => reach_under(&t.child, &compose(m, &t.to_parent)),
         Shape2::Union(u) => u.kids.iter().map(|k| reach_under(k, m)).fold(0.0, f64::max),
         Shape2::Intersection(k) => k.iter().map(|k| reach_under(k, m)).fold(f64::INFINITY, f64::min),
@@ -289,6 +294,10 @@ fn hb_under(s: &Shape2, a: V2, n: f64) -> f64 {
         Shape2::Polygon(p) => leaf(p.paths.iter().flatten().map(|&i| p.points[i].len()).fold(0.0, f64::max)),
         Shape2::Edges(e) => leaf(e.edges.iter().flatten().map(|q| q.len()).fold(0.0, f64::max)),
         Shape2::Outline(o) => leaf(o.pieces.iter().map(|q| piece_reach(q, &IDENTITY2)).fold(0.0, f64::max)),
+        Shape2::Hull(h) => {
+            let b = h.bounds2();
+            leaf(corners(b.min, b.max))
+        }
         Shape2::Transform(t) => hb_under(&t.child, t.to_child.apply(a), n * t.norm),
         Shape2::Union(u) => u.kids.iter().map(|k| hb_under(k, a, n)).chain(u.boxes.iter().filter(|b| !b.is_empty()).map(|b| leaf(corners(b.min, b.max)))).fold(0.0, f64::max),
         Shape2::Intersection(k) => k.iter().map(|k| hb_under(k, a, n)).fold(0.0, f64::max),

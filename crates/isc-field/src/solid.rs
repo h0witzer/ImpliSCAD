@@ -6,7 +6,8 @@
 //! uniformly scaled transform keeps exactness; booleans of two or more operands,
 //! non-uniform transforms, twisted or scaled extrusions and helical sweeps give bounds (a
 //! partial revolve is exact with its shape: sweep.rs; a spring is exact outside, and inside
-//! where its wire is no thicker than its helix's reach: helix.rs). The sign is exact wherever the value is not zero.
+//! where its wire is no thicker than its helix's reach: helix.rs; a hull is exact to a
+//! tolerance of its size: hull.rs). The sign is exact wherever the value is not zero.
 //! Where it is exactly zero the value cannot tell surface from a face two operands share
 //! (a crack between parts placed face to face reads zero with material on both sides; a
 //! skin left by a flush cut reads zero with air on both sides), so anything that asks
@@ -50,6 +51,8 @@ pub enum Solid {
     Helix(Box<HelixSweep>),
     /// A closed triangle mesh, exact as given.
     Polyhedron(Box<Polyhedron>),
+    /// The convex hull of the child (hull.rs): exact, to `hull::TOL` of its size.
+    Hull(Box<Hull<Solid>>),
     /// The child seen through an affine map.
     Transform(Box<Transform<Solid, Affine>>),
     Union(Box<Union<Solid, Aabb>>),
@@ -73,6 +76,8 @@ pub enum Shape2 {
     /// Closed contours of segments and quadratic and cubic Bezier curves filled by the
     /// nonzero rule: glyph outlines (outline.rs).
     Outline(Box<Outline>),
+    /// The convex hull of the child (hull.rs): exact, to `hull::TOL` of its size.
+    Hull(Box<Hull<Shape2>>),
     Transform(Box<Transform<Shape2, Affine2>>),
     Union(Box<Union<Shape2, Aabb2>>),
     Intersection(Vec<Shape2>),
@@ -253,6 +258,7 @@ pub struct Revolve {
     pub exact: bool,
 }
 
+pub use crate::hull::Hull;
 pub use crate::mesh3::Polyhedron;
 pub use crate::helix::{HelixMap, HelixSweep, Spring};
 pub use crate::sweep::{Sector, Twist, TwistMap};
@@ -310,6 +316,7 @@ impl Shape2 {
             Shape2::Polygon(poly) => edge_field(p, poly.edges()),
             Shape2::Edges(e) => edge_field(p, e.edges.iter().map(|e| (e[0], e[1]))),
             Shape2::Outline(o) => o.sd(p),
+            Shape2::Hull(h) => h.convex.sd2(p),
             Shape2::Transform(t) => t.child.sd(t.to_child.apply(p)) / t.norm,
             Shape2::Union(u) => union2(u, p, f64::INFINITY),
             Shape2::Intersection(kids) => kids.iter().map(|k| k.sd(p)).fold(f64::NEG_INFINITY, f64::max),
@@ -328,6 +335,7 @@ impl Shape2 {
             Shape2::Polygon(p) => p.bounds,
             Shape2::Edges(e) => e.bounds,
             Shape2::Outline(o) => o.bounds,
+            Shape2::Hull(h) => h.bounds2(),
             Shape2::Transform(t) => t.to_parent.bounds(t.child.bounds()),
             Shape2::Union(u) => u.boxes.iter().fold(Aabb2::EMPTY, |a, &b| a.union(b)),
             Shape2::Intersection(kids) => kids.iter().fold(Aabb2 { min: V2::new(f64::NEG_INFINITY, f64::NEG_INFINITY), max: V2::new(f64::INFINITY, f64::INFINITY) }, |a, k| a.intersect(k.bounds())),
@@ -337,7 +345,7 @@ impl Shape2 {
 
     pub fn exact(&self) -> bool {
         match self {
-            Shape2::Empty | Shape2::Circle { .. } | Shape2::Rect { .. } | Shape2::Polygon(_) | Shape2::Edges(_) => true,
+            Shape2::Empty | Shape2::Circle { .. } | Shape2::Rect { .. } | Shape2::Polygon(_) | Shape2::Edges(_) | Shape2::Hull(_) => true,
             // Exact where every piece bounds the fill (`Outline::exact`).
             Shape2::Outline(o) => o.exact(),
             Shape2::Transform(t) => t.to_parent.is_similarity() && t.child.exact(),
@@ -347,6 +355,7 @@ impl Shape2 {
 
     pub fn nodes(&self) -> usize {
         1 + match self {
+            Shape2::Hull(h) => h.child.nodes(),
             Shape2::Transform(t) => t.child.nodes(),
             Shape2::Union(u) => u.kids.iter().map(Shape2::nodes).sum(),
             Shape2::Intersection(k) => k.iter().map(Shape2::nodes).sum(),
@@ -415,6 +424,7 @@ impl Solid {
             Solid::Spring(s) => s.sd(p),
             Solid::Helix(h) => h.sd(p),
             Solid::Polyhedron(m) => m.sd(p),
+            Solid::Hull(h) => h.convex.sd(p),
             Solid::Transform(t) => t.child.sd(t.to_child.apply(p)) / t.norm,
             Solid::Union(u) => union3(u, p, f64::INFINITY),
             Solid::Intersection(kids) => kids.iter().map(|k| k.sd(p)).fold(f64::NEG_INFINITY, f64::max),
@@ -449,6 +459,7 @@ impl Solid {
             Solid::Spring(s) => crate::helix::world_bounds(&s.frame, |d| s.support_local(d)),
             Solid::Helix(h) => crate::helix::world_bounds(&h.frame, |d| h.support_local(d).0),
             Solid::Polyhedron(m) => m.bounds,
+            Solid::Hull(h) => h.convex.bounds,
             Solid::Transform(t) => t.to_parent.bounds(t.child.bounds()),
             Solid::Union(u) => u.boxes.iter().fold(Aabb::EMPTY, |a, &b| a.union(b)),
             Solid::Intersection(kids) => {
@@ -463,6 +474,8 @@ impl Solid {
     pub fn exact(&self) -> bool {
         match self {
             Solid::Empty | Solid::Sphere { .. } | Solid::Cuboid { .. } | Solid::Frustum { .. } | Solid::Polyhedron(_) => true,
+            // Within `hull::TOL` of its size, never larger in magnitude.
+            Solid::Hull(_) => true,
             Solid::Extrude { shape, .. } => shape.exact(),
             Solid::Revolve(r) => r.exact,
             // A twisted or scaled extrusion's field is divided by its Lipschitz constant
@@ -486,6 +499,7 @@ impl Solid {
             Solid::Twist(t) => t.shape.nodes(),
             Solid::Sector(s) => s.shape.nodes(),
             Solid::Helix(h) => h.field.nodes(),
+            Solid::Hull(h) => h.child.nodes(),
             Solid::Transform(t) => t.child.nodes(),
             Solid::Union(u) => u.kids.iter().map(Solid::nodes).sum(),
             Solid::Intersection(k) => k.iter().map(Solid::nodes).sum(),

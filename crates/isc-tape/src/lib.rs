@@ -21,6 +21,8 @@
 //!   grouped in space, so step 2's pruning can settle a whole group at once.
 //! - **Springs and helical sweeps are one shape each**, read in their frames: their nearest
 //!   points and copies of the profile are found per point, so there is nothing to unroll.
+//! - **A hull is one shape** (a 2D hull one plane shape): its value is a max over
+//!   directions found per point, which min, max and negation above it read like any other.
 //! - **2D shapes are plane shapes**: the point is lifted into the plane (x, y for an extrude;
 //!   the distance from the axis and z for a revolve) and read through the shape's own 2D
 //!   map. An extrude adds a slab shape for its height and an `Extrude` instruction.
@@ -36,6 +38,7 @@ pub use special::{Scratch, Special};
 use std::sync::Arc;
 
 use isc_field::geom::{Aabb, Affine, Affine2, V2, V3};
+use isc_field::hull::Convex;
 use isc_field::solid::{HelixSweep, Polyhedron, Shape2, Solid, Spring, TwistMap, Union};
 use isc_field::sweep::wedge_side;
 
@@ -85,7 +88,10 @@ pub enum Kind {
     /// its copies of the profile are found per point. The viewer reads sweeps whose profile
     /// is one plane shape under 2D maps.
     Helix(Arc<HelixSweep>),
-    /// A 2D shape (a circle, a rectangle, a polygon, edges or an outline, as `Shape2`) at
+    /// A hull (`isc_field::hull::Convex`), read in its frame: one shape, its value found per
+    /// point by the search over directions.
+    Hull(Arc<Convex>),
+    /// A 2D shape (a circle, a rectangle, a polygon, edges, an outline or a 2D hull, as `Shape2`) at
     /// `map2(lift(p))`, divided by `div2` (and by the shape's `div`).
     Plane { lift: Lift, map2: Affine2, div2: f64, shape: Arc<Shape2> },
 }
@@ -124,6 +130,7 @@ impl Shape {
             Kind::Wedge { lo, hi, reflex } => wedge_side(*lo, *hi, *reflex, q.x, q.y),
             Kind::Spring(sp) => sp.sd_local(q),
             Kind::Helix(h) => h.sd_local(q),
+            Kind::Hull(c) => c.sd(q),
             Kind::Plane { lift, map2, div2, shape } => match lift {
                 Lift::Xy => shape.sd(map2.apply(V2::new(q.x, q.y))) / div2,
                 Lift::Rz => shape.sd(map2.apply(V2::new(q.x.hypot(q.y), q.z))) / div2,
@@ -157,6 +164,7 @@ impl Shape {
             (Kind::Wedge { lo, hi, reflex }, Kind::Wedge { lo: l2, hi: h2, reflex: r2 }) => lo == l2 && hi == h2 && reflex == r2,
             (Kind::Spring(a), Kind::Spring(b)) => a == b,
             (Kind::Helix(a), Kind::Helix(b)) => a.map == b.map && a.frame == b.frame && same2(&a.field, &b.field),
+            (Kind::Hull(a), Kind::Hull(b)) => a.same(b),
             (Kind::Plane { lift, map2, div2, shape }, Kind::Plane { lift: l2, map2: m2, div2: d2, shape: s2 }) => lift == l2 && map2 == m2 && div2 == d2 && same2(shape, s2),
             _ => false,
         }
@@ -176,6 +184,7 @@ impl Shape {
             Kind::Polyhedron(m) => m.bounds,
             Kind::Spring(sp) => sp.local_bounds(),
             Kind::Helix(h) => h.local_bounds(),
+            Kind::Hull(c) => c.bounds,
             Kind::Slab { .. } | Kind::Wedge { .. } | Kind::Plane { .. } => return None,
         };
         Some(self.map.inverse()?.bounds(local))
@@ -190,6 +199,7 @@ fn same2(a: &Shape2, b: &Shape2) -> bool {
         (Shape2::Edges(x), Shape2::Edges(y)) => x.edges.len() == y.edges.len() && x.edges.iter().zip(&y.edges).all(|(p, q)| (0..2).all(|i| p[i].x == q[i].x && p[i].y == q[i].y)),
         // The joints follow from the pieces; the fill rule does not.
         (Shape2::Outline(x), Shape2::Outline(y)) => x.pieces == y.pieces && x.fill == y.fill,
+        (Shape2::Hull(x), Shape2::Hull(y)) => x.convex.same(&y.convex),
         // Whole trees: a helical sweep's profile.
         (Shape2::Empty, Shape2::Empty) => true,
         (Shape2::Transform(x), Shape2::Transform(y)) => x.to_child == y.to_child && x.norm == y.norm && same2(&x.child, &y.child),
@@ -334,6 +344,7 @@ impl Tape {
             // One shape each, read in the node's frame (an orthogonal map: no divisor).
             Solid::Spring(sp) => self.shape(map.then(&sp.frame), div, Kind::Spring(Arc::new((**sp).clone()))),
             Solid::Helix(h) => self.shape(map.then(&h.frame), div, Kind::Helix(Arc::new((**h).clone()))),
+            Solid::Hull(h) => self.shape(map, div, Kind::Hull(Arc::new(h.convex.clone()))),
             Solid::Transform(t) => self.solid(&t.child, map.then(&t.to_child), div * t.norm),
             Solid::Union(u) => self.union3(u, map, div),
             Solid::Intersection(kids) => {
@@ -408,7 +419,7 @@ impl Tape {
         let leaf = |t: &mut Tape, shape: Shape2| t.shape(map, div, Kind::Plane { lift, map2, div2, shape: Arc::new(shape) });
         match s {
             Shape2::Empty => self.infinity(true),
-            Shape2::Circle { .. } | Shape2::Rect { .. } | Shape2::Polygon(_) | Shape2::Edges(_) | Shape2::Outline(_) => leaf(self, s.clone()),
+            Shape2::Circle { .. } | Shape2::Rect { .. } | Shape2::Polygon(_) | Shape2::Edges(_) | Shape2::Outline(_) | Shape2::Hull(_) => leaf(self, s.clone()),
             Shape2::Transform(t) => self.plane(&t.child, lift, map, div, then2(&map2, &t.to_child), div2 * t.norm),
             Shape2::Union(u) => {
                 let mut vs = Vec::new();

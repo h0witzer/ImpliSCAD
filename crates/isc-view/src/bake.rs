@@ -172,6 +172,8 @@ fn plane_leaf(s: &Shape2) -> Option<(&Shape2, Affine2, f64)> {
 
 /// The model's shapes as the kernel reads them, and their tables; an error for a shape the
 /// interpreter cannot read.
+const HULL_NOT_YET: &str = "the viewer does not draw hull() yet (its field is exact on the CPU: impliscad's other commands read it); planned: hull bricks baked on the CPU";
+
 fn pack(tape: &Tape) -> Result<(Vec<ShapeG>, Vec<[f32; 4]>), String> {
     let mut tables: Vec<[f32; 4]> = Vec::new();
     let shapes = tape
@@ -225,6 +227,11 @@ fn pack(tape: &Tape) -> Result<(Vec<ShapeG>, Vec<[f32; 4]>), String> {
                     g.l0 = [f(sp.r), f(sp.wire), f(sp.p), f(sp.whole)];
                     g.l1 = [f(sp.rem), 0.0, 0.0, 0.0];
                 }
+                // The GPU search over directions spills on integrated GPUs (2.4 ms a point
+                // measured, past a display driver's reset time per batch); hull bricks are to be
+                // baked on the CPU and the caster to read them from the cache (planned).
+                Kind::Hull(_) => return Err(HULL_NOT_YET.into()),
+                Kind::Plane { shape, .. } if matches!(**shape, Shape2::Hull(_)) => return Err(HULL_NOT_YET.into()),
                 Kind::Helix(h) => {
                     // The profile as one plane shape under its 2D maps; lift 3.
                     let (leaf, map2, div2) = plane_leaf(&h.field).ok_or("the viewer reads helical sweeps whose profile is one polygon, circle, rectangle or outline (under 2D maps); this one is built from booleans (planned)")?;

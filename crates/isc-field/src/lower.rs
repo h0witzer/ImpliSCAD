@@ -7,7 +7,7 @@
 use isc_csg::{Call, Value};
 
 use crate::geom::{Aabb2, Affine, Affine2, V2, V3};
-use crate::solid::{Edges, Polygon, Polyhedron, Revolve, Sector, Shape2, Solid, Spring, Transform, Twist, Union};
+use crate::solid::{Edges, Hull, Polygon, Polyhedron, Revolve, Sector, Shape2, Solid, Spring, Transform, Twist, Union};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -59,7 +59,6 @@ fn err(c: &Call, message: impl Into<String>) -> Error {
 
 /// Operations OpenSCAD has that v0 does not read yet, with where they are planned.
 const PLANNED: &[(&str, &str)] = &[
-    ("hull", "v1: hulls of convex children by support functions"),
     ("minkowski", "v1: Minkowski sums with convex shapes as sweeps; with a sphere it needs the exact distance of a boolean result"),
     ("offset", "v1: 2D offsets need the exact distance of a boolean result"),
     ("projection", "v1"),
@@ -178,6 +177,15 @@ impl Cx<'_> {
     fn call(&mut self, c: &Call) -> Result<Lowered, Error> {
         match c.name.as_str() {
             "group" | "union" | "render" | "color" => self.group(&c.children, Some(c)),
+            // The hull of the children's union (hull.rs).
+            "hull" => {
+                let kids = self.kids(&c.children)?;
+                Ok(match self.split(kids, Some(c))? {
+                    Split::Empty => Lowered::Empty,
+                    Split::S3(v) => Hull::of_solid(union3(v)).map_err(|m| err(c, m))?.map_or(Lowered::Empty, |h| Lowered::S3(Solid::Hull(Box::new(h)))),
+                    Split::S2(v) => Hull::of_shape(union2(v)).map_err(|m| err(c, m))?.map_or(Lowered::Empty, |h| Lowered::S2(Shape2::Hull(Box::new(h)))),
+                })
+            }
             "difference" | "intersection" => {
                 let kids = self.kids_keep_first(c)?;
                 let inter = c.name == "intersection";
@@ -877,9 +885,9 @@ mod tests {
 
     #[test]
     fn unsupported_is_named() {
-        let e = lower(&isc_csg::parse("group() {\n hull() { sphere(r = 1); }\n}").unwrap(), &Options::default()).unwrap_err();
+        let e = lower(&isc_csg::parse("group() {\n minkowski() { sphere(r = 1); }\n}").unwrap(), &Options::default()).unwrap_err();
         assert_eq!(e.line, 2);
-        assert!(e.message.contains("hull") && e.message.contains("v1"), "{e}");
+        assert!(e.message.contains("minkowski") && e.message.contains("v1"), "{e}");
     }
 
     #[test]
