@@ -663,6 +663,12 @@ mod tests {
         gpu_bricks_match(isc_field::sweep::specimen_solid(), &[-2, -1]);
     }
 
+    /// The same for springs and helical sweeps.
+    #[test]
+    fn gpu_helix_bricks_are_the_cpu_bricks() {
+        gpu_bricks_match(isc_field::helix::specimen_solid(), &[-3, -2]);
+    }
+
     fn gpu_bricks_match(s: isc_field::Solid, levels: &[i32]) {
         let gpu = Cache::new(Model::new(s.clone(), crate::source::Read::Gpu));
         if gpu.src.gpu_bake().is_none() {

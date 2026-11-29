@@ -67,7 +67,8 @@ libraries run unchanged, and new field-native modules sit beside the old ones.
   language and hand the result to `polyhedron()`. By the time any evaluator sees them, the
   facets are already baked in at the library's `$fn`. Running that code faithfully gives the
   same faceted output. Exact springs and threads need modules that say what they mean:
-  `helix_sweep`, `thread`, `fillet`, `smooth_union`, `shell`, `offset3d`, `lattice`.
+  `spring` (built), a helical sweep (its engine built, to be reached through BOSL2's own
+  modules), `thread`, `fillet`, `smooth_union`, `shell`, `offset3d`, `lattice`.
 - **So:** OpenSCAD's semantics where a file uses OpenSCAD's modules, plus field-native
   modules that OpenSCAD does not have. Files that use only OpenSCAD's modules stay valid
   OpenSCAD.
@@ -522,6 +523,28 @@ OpenSCAD's `.csg` export holds, so lowering is shared and OpenSCAD is the oracle
 - Next: library interception (a call to a known library module, such as BOSL2's
   threads, replaced by an exact field-native one) and the field-native modules; BOSL2 as
   the next conformance set.
+
+*Helices, 2026-11-28* (`crates/isc-field/src/helix.rs`, ImpliSCAD's own, no OpenSCAD code):
+- **`spring(r | d, wire_r | wire_d, pitch, turns | h, start = 0, center = false)`**, the
+  first field-native module (`crates/isc-scad/src/extensions.rs`, asked for after
+  OpenSCAD's modules; `tests/fixtures/helix.scad`). `Solid::Spring`: the distance to the
+  helix segment less the wire, exact (nearest points by root isolation over five copies of
+  the turn, a fixed set at any count of turns: 1e-14 against brute force, 50 turns
+  included; GPU 4e-6 against the CPU). Exact inside too where the wire is no thicker than
+  the helix's reach, which a certified interval search decides (`Spring::exact`).
+- **The helical sweep engine**, `Solid::Helix` (`helix::helix_sweep`): a profile in the
+  (rho, z) plane, a radius offset, pitch, start and sweep angle, handedness; a pitch of 0 is
+  a revolve. A proven bound with exact sign and surface: the profile's copies in p's half
+  plane scaled by the screw's shear 1 / L(rho), a clamp for the scale's own gradient, a
+  guard for the bore, and Twist's hull combination. Near the surface a thread reads 0.99 of
+  the true distance or more; sweeps close to the axis with a loose pitch read less (0.25 at
+  worst near an auger flight's inner edge). Profiles reaching the axis are refused. Per
+  Derek (2026-11-28) no module reaches it yet: BOSL2's `spiral_sweep` and thread modules are
+  to map onto it by interception, so there is one spelling. The viewer reads sweeps of one
+  plane shape; the field file cannot hold one.
+- `view --check` on the demo reports grazing rays at silhouettes (at most half a cell deep,
+  none stopping on nothing), as a rod with revolved torus grooves does; the caster's
+  rounding of convex edges, not the fields.
 
 ### Open problems
 

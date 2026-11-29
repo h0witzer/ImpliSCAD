@@ -4,11 +4,13 @@
 //!
 //! The language is ported from OpenSCAD's sources (src/core), which are GPL-2.0-or-later;
 //! files holding translated code carry OpenSCAD's notice. This crate is the only place such
-//! code lives: the renderer side (isc-view, isc-tape) does not depend on it.
+//! code lives: the renderer side (isc-view, isc-tape) does not depend on it. ImpliSCAD's own
+//! modules (extensions.rs: `spring`) are not ports and come after OpenSCAD's.
 
 pub mod ast;
 pub mod builtins;
 pub mod eval;
+pub mod extensions;
 pub mod lex;
 pub mod modules;
 pub mod natives;

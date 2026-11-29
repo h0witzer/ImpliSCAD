@@ -475,6 +475,13 @@ mod tests {
         assert!(answered > 1000, "only {answered} face nodes answered");
     }
 
+    /// Springs and helical sweeps: their regions' tapes hold too, and some settle.
+    #[test]
+    fn helices() {
+        let (regions, settled, _) = holds_with(&isc_field::helix::specimen_solid());
+        assert!(regions > 64 && settled > 0, "{regions} regions, {settled} settled");
+    }
+
     /// Twisted, scaled and partial sweeps: their regions' tapes hold too, and some settle.
     #[test]
     fn sweeps() {

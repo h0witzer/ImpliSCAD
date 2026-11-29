@@ -22,14 +22,17 @@ struct Shape {
     // A plane shape's 2D map: rows (m00, m01, t0) and (m10, m11, t1); p0.w its divisor.
     p0: vec4<f32>,
     p1: vec4<f32>,
-    // x kind, y lift (0 x y, 1 rho z, 2 a twisted or scaled extrusion's pulled-back point),
-    // z first table entry, w table entries.
+    // x kind, y lift (0 x y, 1 rho z, 2 a twisted or scaled extrusion's pulled-back point,
+    // 3 a helical sweep's profile), z first table entry, w table entries.
     k: vec4<u32>,
-    // x the shape's divisor; an outline's ellipses in y, and z 1 for the even-odd rule.
+    // x the shape's divisor; an outline's ellipses in y, and z 1 for the even-odd rule; w a
+    // helical sweep's hull margin.
     d: vec4<f32>,
     // A twisted extrusion's lift: l0 (h, twist in radians, top scale x, y), l1 (its
     // Lipschitz constant, C's radii at the bottom and the top). A wedge's directions lo
-    // (l0.xy) and hi (l0.zw), and a.x 1 for a reflex wedge.
+    // (l0.xy) and hi (l0.zw), and a.x 1 for a reflex wedge. A spring (kind 10): l0 (r, wire,
+    // pitch, whole turns), l1.x the remaining turn in radians. A helical sweep: l0 (pitch,
+    // whole turns, remainder, eps), l1 (rho_min, rho_max, zlo, zhi) (isc_field::helix).
     l0: vec4<f32>,
     l1: vec4<f32>,
 };
@@ -199,6 +202,57 @@ fn mesh(p: vec3<f32>, first: u32, n: u32) -> f32 {
     return select(d, -d, abs(w / 12.566370614359172) > 0.5);
 }
 
+// A plane shape's value at l (its plane's point, before the shape's own 2D map).
+fn plane_leaf(s: Shape, l: vec2<f32>) -> f32 {
+    let r = vec2<f32>(dot(s.p0.xy, l) + s.p0.z, dot(s.p1.xy, l) + s.p1.z);
+    var d = 0.0;
+    if (s.k.x == 5u) {
+        d = length(r) - s.a.x;
+    } else if (s.k.x == 6u) {
+        d = rect(r, s.a.xy);
+    } else if (s.k.x == 8u) {
+        d = outline(r, s.k.z, u32(s.a.x), u32(s.a.y), u32(s.a.z), u32(s.a.w), u32(s.d.y), s.d.z > 0.5);
+    } else {
+        d = edges(r, s.k.z, s.k.w);
+    }
+    return d / s.p0.w;
+}
+
+// A helical sweep in its frame (isc_field::helix::HelixMap::inner, as isc_wgsl writes it).
+fn helix_sweep(s: Shape, q: vec3<f32>) -> f32 {
+    let h0 = s.l0;
+    let h1 = s.l1;
+    let h = isc_helix_at(q, h0, h1, s.d.w);
+    let c0 = isc_helix_cap(plane_leaf(s, h.c0.xy), h.c0.z);
+    let c1 = isc_helix_cap(plane_leaf(s, h.c1.xy), h.c1.z);
+    var best = min(c0, c1);
+    var din = 1.0e30;
+    for (var k = max(h.k0, 0); k <= h.kmax; k++) {
+        let z = h.z0 - f32(k) * h0.x;
+        let bd = max(h1.z - z, z - h1.w);
+        if (bd >= best) {
+            if (k > h.k0) {
+                break;
+            }
+            continue;
+        }
+        let v = max(plane_leaf(s, vec2<f32>(h.rho, z)), bd);
+        din = min(din, v);
+        best = min(best, v);
+    }
+    for (var k = min(h.k0 - 1, h.kmax); k >= 0; k--) {
+        let z = h.z0 - f32(k) * h0.x;
+        let bd = max(h1.z - z, z - h1.w);
+        if (bd >= best) {
+            break;
+        }
+        let v = max(plane_leaf(s, vec2<f32>(h.rho, z)), bd);
+        din = min(din, v);
+        best = min(best, v);
+    }
+    return isc_helix_end(h, din, c0, c1, h0, h1);
+}
+
 fn shape_sd(k: u32, p: vec3<f32>) -> f32 {
     let s = shapes[k];
     let q = vec3<f32>(dot(s.m0.xyz, p) + s.m0.w, dot(s.m1.xyz, p) + s.m1.w, dot(s.m2.xyz, p) + s.m2.w);
@@ -222,7 +276,13 @@ fn shape_sd(k: u32, p: vec3<f32>) -> f32 {
         case 9u: {
             v = isc_wedge_side(q.xy, s.l0, s.a.x > 0.5);
         }
+        case 10u: {
+            v = isc_spring(q, s.l0, s.l1.x);
+        }
         default: {
+            if (s.k.y == 3u) {
+                return helix_sweep(s, q) / s.d.x;
+            }
             var l = q.xy;
             // A twisted extrusion's factor sigma / L (0 at an apex): isc_tape::Lift::Twist.
             var kf = 1.0;
@@ -233,18 +293,7 @@ fn shape_sd(k: u32, p: vec3<f32>) -> f32 {
                 l = u.xy;
                 kf = u.z / s.l1.x;
             }
-            let r = vec2<f32>(dot(s.p0.xy, l) + s.p0.z, dot(s.p1.xy, l) + s.p1.z);
-            var d = 0.0;
-            if (s.k.x == 5u) {
-                d = length(r) - s.a.x;
-            } else if (s.k.x == 6u) {
-                d = rect(r, s.a.xy);
-            } else if (s.k.x == 8u) {
-                d = outline(r, s.k.z, u32(s.a.x), u32(s.a.y), u32(s.a.z), u32(s.a.w), u32(s.d.y), s.d.z > 0.5);
-            } else {
-                d = edges(r, s.k.z, s.k.w);
-            }
-            v = select(d / s.p0.w * kf, 0.0, kf <= 0.0);
+            v = select(plane_leaf(s, l) * kf, 0.0, kf <= 0.0);
         }
     }
     return v / s.d.x;

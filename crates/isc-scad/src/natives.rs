@@ -1,5 +1,5 @@
 //! OpenSCAD's builtin functions (builtins.rs) and geometry modules (modules.rs), as the
-//! evaluator asks for them.
+//! evaluator asks for them, and after OpenSCAD's modules ImpliSCAD's own (extensions.rs).
 
 use crate::eval::Natives;
 use crate::params::Args;
@@ -57,10 +57,14 @@ impl Natives for OpenScad {
     }
 
     fn module_children(&self, name: &str) -> Option<bool> {
-        crate::modules::takes_children(name)
+        crate::modules::takes_children(name).or_else(|| crate::extensions::takes_children(name))
     }
 
     fn instantiate(&self, name: &str, args: Args, specials: &dyn Fn(&str) -> Option<Value>, children: Vec<Call>, has_children: bool, line: usize, file: &Path, warnings: &mut Vec<String>) -> Option<Call> {
+        if crate::modules::takes_children(name).is_none() {
+            // Not one of OpenSCAD's: ImpliSCAD's own, if it is one of those.
+            return crate::extensions::instantiate(name, args, specials, has_children, line, warnings).flatten();
+        }
         let opts = crate::modules::Options { file: Some(file.to_path_buf()), cwd: self.cwd.clone(), ..Default::default() };
         crate::modules::instantiate_with(name, args, specials, children, has_children, line, &opts, warnings).flatten()
     }

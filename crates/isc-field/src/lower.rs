@@ -7,7 +7,7 @@
 use isc_csg::{Call, Value};
 
 use crate::geom::{Aabb2, Affine, Affine2, V2, V3};
-use crate::solid::{Edges, Polygon, Polyhedron, Revolve, Sector, Shape2, Solid, Transform, Twist, Union};
+use crate::solid::{Edges, Polygon, Polyhedron, Revolve, Sector, Shape2, Solid, Spring, Transform, Twist, Union};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -452,6 +452,19 @@ impl Cx<'_> {
                 };
                 Ok(Lowered::S3(if angle == 360.0 { revolve(shape) } else { sector(shape, start, angle) }.map_err(|m| err(c, m))?))
             }
+            "spring" => {
+                // ImpliSCAD's own module (isc-scad's extensions.rs writes it normalized): a
+                // round wire along a helix starting at angle `start` on height 0, rising
+                // |pitch| a turn (left-handed where pitch < 0); `center` centers the helix in
+                // z. Exact (helix.rs).
+                let r = num(c, "r", 0, None)?;
+                let wire = num(c, "wire_r", 1, None)?;
+                let pitch = num(c, "pitch", 2, None)?;
+                let turns = num(c, "turns", 3, None)?;
+                let start = num(c, "start", 4, Some(0.0))?;
+                let s = Solid::Spring(Box::new(Spring::new(r, wire, pitch, turns, start).map_err(|m| err(c, m))?));
+                Ok(Lowered::S3(if flag(c, "center", false) { translate3(s, V3::new(0.0, 0.0, -pitch.abs() * turns / 2.0)) } else { s }))
+            }
             "resize" => {
                 let newsize = match c.arg("newsize", 0) {
                     Some(v @ Value::Vec(_)) => {
@@ -712,7 +725,7 @@ fn ring_solid(n: usize, rings: &[(f64, f64)]) -> Solid {
 }
 
 /// A revolve, with its field made exact for polygons that touch the axis.
-fn revolve(shape: Shape2) -> Result<Solid, String> {
+pub(crate) fn revolve(shape: Shape2) -> Result<Solid, String> {
     let b = shape.bounds();
     let shape = if b.max.x <= 0.0 {
         // All on the negative side: OpenSCAD revolves its mirror image.
@@ -746,7 +759,7 @@ fn revolve(shape: Shape2) -> Result<Solid, String> {
 /// A partial revolve (sweep.rs), its shape on the positive side. OpenSCAD puts a point
 /// (x, z) at (x cos a, x sin a, z), so a shape on the negative side lands half a turn on: it
 /// is mirrored and its start moved by 180 degrees.
-fn sector(shape: Shape2, start: f64, angle: f64) -> Result<Solid, String> {
+pub(crate) fn sector(shape: Shape2, start: f64, angle: f64) -> Result<Solid, String> {
     let b = shape.bounds();
     let (shape, start) = if b.max.x <= 0.0 {
         (transform2(shape, Affine2 { m: [[-1.0, 0.0], [0.0, 1.0]], t: V2::new(0.0, 0.0) }).unwrap(), start + 180.0)

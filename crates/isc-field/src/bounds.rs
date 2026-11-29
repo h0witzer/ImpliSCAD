@@ -72,6 +72,10 @@ pub fn support(s: &Solid, d: V3) -> (f64, bool) {
         Solid::Twist(t) => t.support(d),
         // Exact: the shape's support along the best reach in the wedge (sweep.rs).
         Solid::Sector(s) => s.support(d),
+        // Exact: the helix's farthest point plus the wire (helix.rs).
+        Solid::Spring(s) => (s.support_local(crate::helix::frame_dir(&s.frame, d)), true),
+        // Exact along the axis and across it, an upper bound otherwise (helix.rs).
+        Solid::Helix(h) => h.support_local(crate::helix::frame_dir(&h.frame, d)),
         Solid::Polyhedron(m) => (m.tris.iter().flatten().map(|&i| m.points[i as usize].dot(d)).fold(f64::NEG_INFINITY, f64::max), true),
         Solid::Transform(t) => {
             let m = t.to_parent.m;

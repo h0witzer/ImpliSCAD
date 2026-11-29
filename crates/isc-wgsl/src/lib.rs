@@ -12,15 +12,16 @@
 use std::fmt::Write;
 
 use isc_field::geom::{Affine, Affine2, V2, V3};
-use isc_field::solid::{Fill, Outline, Piece, Polyhedron, Shape2, Solid};
+use isc_field::solid::{Fill, HelixSweep, Outline, Piece, Polyhedron, Shape2, Solid};
 
 /// The functions an outline's field reads (outline.wgsl): the distance to quadratic and
 /// cubic pieces and circular and elliptical arcs, and their signed crossings, in single
 /// precision. Shared with the viewer's interpreter.
 pub const OUTLINE_WGSL: &str = include_str!("outline.wgsl");
 
-/// The functions twisted and scaled extrusions and partial revolves read (sweep.wgsl): the
-/// pulled-back point and the wedge's side, in single precision. Shared with the viewer's
+/// The functions twisted and scaled extrusions, partial revolves, springs and helical sweeps
+/// read (sweep.wgsl): the pulled-back point, the wedge's side, the spring's distance and the
+/// helical sweep's frame, ends and finish, in single precision. Shared with the viewer's
 /// interpreter.
 pub const SWEEP_WGSL: &str = include_str!("sweep.wgsl");
 
@@ -221,6 +222,16 @@ impl Gen {
                 let side = self.emit("v", format!("isc_wedge_side({p}.xy, vec4<f32>({}, {}, {}, {}), {})", f(s.lo.x), f(s.lo.y), f(s.hi.x), f(s.hi.y), s.reflex));
                 self.emit("v", format!("select(min({c0}, {c1}), max(max({d}, -{c0}), -{c1}), {side} <= 0.0)"))
             }
+            Solid::Spring(sp) => {
+                // isc_field::helix::Spring::sd: read in its frame.
+                let q = self.emit("p", format!("{} * {p}", mat3(&sp.frame)));
+                self.emit("v", format!("isc_spring({q}, vec4<f32>({}, {}, {}, {}), {})", f(sp.r), f(sp.wire), f(sp.p), f(sp.whole), f(sp.rem)))
+            }
+            Solid::Helix(h) => {
+                let fun = self.helix_fn(h);
+                let q = self.emit("p", format!("{} * {p}", mat3(&h.frame)));
+                self.emit("v", format!("{fun}({q})"))
+            }
             Solid::Polyhedron(m) => {
                 let fun = self.mesh_fn(m);
                 self.emit("v", format!("{fun}({p})"))
@@ -325,6 +336,66 @@ impl Gen {
         self.tables += 1;
         let fun = format!("isc_plane_{}", self.tables);
         let _ = write!(self.globals, "\nfn {fun}(q: vec2<f32>) -> f32 {{\n{body}    return {d};\n}}\n");
+        fun
+    }
+
+    /// A helical sweep's field as a function of the point in its frame
+    /// (isc_field::helix::HelixMap::inner): the profile read in each end's plane, then in the
+    /// copies outward from the one nearest the profile's middle height until a copy's slab of
+    /// heights reaches the best value so far, as on the CPU.
+    fn helix_fn(&mut self, h: &HelixSweep) -> String {
+        let plane = self.shape_fn(&h.field);
+        let m = &h.map;
+        self.tables += 1;
+        let fun = format!("isc_helix_{}", self.tables);
+        let _ = write!(
+            self.globals,
+            "
+fn {fun}(q: vec3<f32>) -> f32 {{
+    let h0 = vec4<f32>({}, {}, {}, {});
+    let h1 = vec4<f32>({}, {}, {}, {});
+    let h = isc_helix_at(q, h0, h1, {});
+    let c0 = isc_helix_cap({plane}(h.c0.xy), h.c0.z);
+    let c1 = isc_helix_cap({plane}(h.c1.xy), h.c1.z);
+    var best = min(c0, c1);
+    var din = {far};
+    for (var k = max(h.k0, 0); k <= h.kmax; k++) {{
+        let z = h.z0 - f32(k) * h0.x;
+        let bd = max(h1.z - z, z - h1.w);
+        if (bd >= best) {{
+            if (k > h.k0) {{
+                break;
+            }}
+            continue;
+        }}
+        let v = max({plane}(vec2<f32>(h.rho, z)), bd);
+        din = min(din, v);
+        best = min(best, v);
+    }}
+    for (var k = min(h.k0 - 1, h.kmax); k >= 0; k--) {{
+        let z = h.z0 - f32(k) * h0.x;
+        let bd = max(h1.z - z, z - h1.w);
+        if (bd >= best) {{
+            break;
+        }}
+        let v = max({plane}(vec2<f32>(h.rho, z)), bd);
+        din = min(din, v);
+        best = min(best, v);
+    }}
+    return isc_helix_end(h, din, c0, c1, h0, h1);
+}}
+",
+            f(m.p),
+            f(m.whole),
+            f(m.rem),
+            f(m.eps),
+            f(m.rho_min),
+            f(m.rho_max),
+            f(m.zlo),
+            f(m.zhi),
+            f(m.grow),
+            far = f(f64::INFINITY),
+        );
         fun
     }
 
@@ -479,6 +550,20 @@ mod tests {
             assert!(src.contains(f), "{f}");
         }
         validate(&src);
+    }
+
+    #[test]
+    fn helices_validate() {
+        // Springs of every kind and helical sweeps of polygons, circles, rectangles and
+        // outlines, under maps and in a union; and a sweep of a boolean profile.
+        let src = generate(&isc_field::helix::specimen_solid());
+        for f in ["isc_spring(", "fn isc_helix_", "isc_helix_at(", "isc_helix_end("] {
+            assert!(src.contains(f), "{f}");
+        }
+        validate(&src);
+        let profile = isc_field::read("linear_extrude(height = 1) union() { square(size = [1, 1]); circle(r = 0.4); }", &isc_field::Options::default()).unwrap().solid;
+        let Solid::Extrude { shape, .. } = profile else { panic!() };
+        validate(&generate(&isc_field::helix::helix_sweep(*shape, 2.0, 1.5, 10.0, 500.0, true).unwrap()));
     }
 
     #[test]

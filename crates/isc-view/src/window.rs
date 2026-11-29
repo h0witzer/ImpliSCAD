@@ -108,7 +108,7 @@ fn store_baker(load: Loader, asks: Receiver<Ask>, back: Sender<Back>, wake: Even
                             send(Back::Reshape(shapes.clone(), tables.clone()));
                             None
                         }),
-                        _ => crate::store::Store::new(solid, d.clone(), q.clone(), name.clone(), 256 << 20).map(Some),
+                        _ => crate::store::Store::new(solid, d.clone(), q.clone(), name.clone(), crate::store::Store::atlas_budget()).map(Some),
                     };
                     match made {
                         Ok(Some(st)) => {

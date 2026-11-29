@@ -140,7 +140,7 @@ pub struct Renderer {
     bind: wgpu::BindGroup,
     /// The model's frame: coordinates on the GPU are from here.
     pub origin: V3,
-    /// The most bytes the brick atlas may take on the GPU: 256 MB, or less where the
+    /// The most bytes the brick atlas may take on the GPU: `Store::atlas_budget`, or less where the
     /// device allows less (an integrated GPU shares memory with everything else).
     budget: u64,
     /// The caster's stage switches (`View.flags`), when set; else ISC_CASTER_FLAGS.
@@ -154,7 +154,7 @@ impl Renderer {
         // the frame, not the window.
         device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| eprintln!("GPU error: {e}")));
         let lim = device.limits();
-        let budget = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size).min(256 << 20);
+        let budget = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size).min(crate::store::Store::atlas_budget());
         let slot = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,

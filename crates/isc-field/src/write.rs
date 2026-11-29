@@ -2,7 +2,8 @@
 //!
 //! The file is the lowered tree (every `$fn` already decided, every transform folded) in
 //! the same grammar OpenSCAD writes, so OpenSCAD itself opens it, and reading it back
-//! gives the same field bit for bit.
+//! gives the same field bit for bit. ImpliSCAD's own modules (`spring`) are written as
+//! themselves; a file holding one opens in ImpliSCAD only.
 
 use isc_csg::{Arg, Call, Value};
 
@@ -65,6 +66,16 @@ pub fn solid(s: &Solid) -> Result<Call, String> {
             vec![shape(&t.shape)?],
         ),
         Solid::Sector(s) => call("rotate_extrude", vec![("angle", n(s.angle)), ("start", n(s.start))], vec![shape(&s.shape)?]),
+        // ImpliSCAD's own module, not OpenSCAD's: OpenSCAD cannot open a field file holding
+        // one. The numbers as read, so it reads back bit for bit.
+        Solid::Spring(s) => call(
+            "spring",
+            vec![("r", n(s.r)), ("wire_r", n(s.wire)), ("pitch", n(s.pitch)), ("turns", n(s.turns)), ("start", n(s.start)), ("center", Value::Bool(false))],
+            vec![],
+        ),
+        // No source module reaches a helical sweep yet (it is built from Rust; library calls
+        // such as BOSL2's spiral_sweep are to map onto it), so there is nothing to write.
+        Solid::Helix(_) => return Err("the field file cannot hold a helical sweep: no source module states one yet".into()),
         Solid::Polyhedron(m) => call(
             "polyhedron",
             vec![
@@ -116,11 +127,23 @@ pub fn shape(s: &Shape2) -> Result<Call, String> {
 
 /// The field file's text, or why the model has none.
 pub fn field_file(s: &Solid, source: &str) -> Result<String, String> {
-    let mut out = format!("// ImpliSCAD field file v0, lowered from {source}
-// Every circle is exact; $fn has been decided. OpenSCAD opens this file too.
-");
-    out.push_str(&isc_csg::write(&[solid(s)?]));
-    Ok(out)
+    let body = isc_csg::write(&[solid(s)?]);
+    let opens = if own_modules(s) { "It uses ImpliSCAD's own modules (spring): only ImpliSCAD opens it." } else { "OpenSCAD opens this file too." };
+    Ok(format!("// ImpliSCAD field file v0, lowered from {source}
+// Every circle is exact; $fn has been decided. {opens}
+{body}"))
+}
+
+/// Whether the tree holds a node only ImpliSCAD's own modules write.
+fn own_modules(s: &Solid) -> bool {
+    match s {
+        Solid::Spring(_) | Solid::Helix(_) => true,
+        Solid::Transform(t) => own_modules(&t.child),
+        Solid::Union(u) => u.kids.iter().any(own_modules),
+        Solid::Intersection(k) => k.iter().any(own_modules),
+        Solid::Difference(d) => own_modules(&d.0) || own_modules(&d.1),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

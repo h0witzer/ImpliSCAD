@@ -19,6 +19,8 @@
 //!   that lets the CPU skip far operands without changing the value.
 //! - **A large union's mins follow its box tree**, a balanced tree of mins over operands
 //!   grouped in space, so step 2's pruning can settle a whole group at once.
+//! - **Springs and helical sweeps are one shape each**, read in their frames: their nearest
+//!   points and copies of the profile are found per point, so there is nothing to unroll.
 //! - **2D shapes are plane shapes**: the point is lifted into the plane (x, y for an extrude;
 //!   the distance from the axis and z for a revolve) and read through the shape's own 2D
 //!   map. An extrude adds a slab shape for its height and an `Extrude` instruction.
@@ -34,7 +36,7 @@ pub use special::{Scratch, Special};
 use std::sync::Arc;
 
 use isc_field::geom::{Aabb, Affine, Affine2, V2, V3};
-use isc_field::solid::{Polyhedron, Shape2, Solid, TwistMap, Union};
+use isc_field::solid::{HelixSweep, Polyhedron, Shape2, Solid, Spring, TwistMap, Union};
 use isc_field::sweep::wedge_side;
 
 /// An instruction: its operands are earlier instructions' numbers.
@@ -77,6 +79,12 @@ pub enum Kind {
     /// A partial revolve's wedge from `lo` counterclockwise to `hi` (`Sector::side`): at or
     /// below zero in the closed wedge, 1-Lipschitz.
     Wedge { lo: V2, hi: V2, reflex: bool },
+    /// A spring (`isc_field::helix::Spring`), read in its frame (the map holds the frame).
+    Spring(Arc<Spring>),
+    /// A helical sweep (`isc_field::helix::HelixSweep`), read in its frame: one shape, since
+    /// its copies of the profile are found per point. The viewer reads sweeps whose profile
+    /// is one plane shape under 2D maps.
+    Helix(Arc<HelixSweep>),
     /// A 2D shape (a circle, a rectangle, a polygon, edges or an outline, as `Shape2`) at
     /// `map2(lift(p))`, divided by `div2` (and by the shape's `div`).
     Plane { lift: Lift, map2: Affine2, div2: f64, shape: Arc<Shape2> },
@@ -114,6 +122,8 @@ impl Shape {
             Kind::Polyhedron(m) => m.sd(q),
             Kind::Slab { h } => (q.z - h / 2.0).abs() - h / 2.0,
             Kind::Wedge { lo, hi, reflex } => wedge_side(*lo, *hi, *reflex, q.x, q.y),
+            Kind::Spring(sp) => sp.sd_local(q),
+            Kind::Helix(h) => h.sd_local(q),
             Kind::Plane { lift, map2, div2, shape } => match lift {
                 Lift::Xy => shape.sd(map2.apply(V2::new(q.x, q.y))) / div2,
                 Lift::Rz => shape.sd(map2.apply(V2::new(q.x.hypot(q.y), q.z))) / div2,
@@ -145,6 +155,8 @@ impl Shape {
             (Kind::Polyhedron(a), Kind::Polyhedron(b)) => a.points == b.points && a.tris == b.tris,
             (Kind::Slab { h: a }, Kind::Slab { h: b }) => a == b,
             (Kind::Wedge { lo, hi, reflex }, Kind::Wedge { lo: l2, hi: h2, reflex: r2 }) => lo == l2 && hi == h2 && reflex == r2,
+            (Kind::Spring(a), Kind::Spring(b)) => a == b,
+            (Kind::Helix(a), Kind::Helix(b)) => a.map == b.map && a.frame == b.frame && same2(&a.field, &b.field),
             (Kind::Plane { lift, map2, div2, shape }, Kind::Plane { lift: l2, map2: m2, div2: d2, shape: s2 }) => lift == l2 && map2 == m2 && div2 == d2 && same2(shape, s2),
             _ => false,
         }
@@ -162,6 +174,8 @@ impl Shape {
                 Aabb::new(V3::new(-r, -r, 0.0), V3::new(r, r, *h))
             }
             Kind::Polyhedron(m) => m.bounds,
+            Kind::Spring(sp) => sp.local_bounds(),
+            Kind::Helix(h) => h.local_bounds(),
             Kind::Slab { .. } | Kind::Wedge { .. } | Kind::Plane { .. } => return None,
         };
         Some(self.map.inverse()?.bounds(local))
@@ -176,6 +190,12 @@ fn same2(a: &Shape2, b: &Shape2) -> bool {
         (Shape2::Edges(x), Shape2::Edges(y)) => x.edges.len() == y.edges.len() && x.edges.iter().zip(&y.edges).all(|(p, q)| (0..2).all(|i| p[i].x == q[i].x && p[i].y == q[i].y)),
         // The joints follow from the pieces; the fill rule does not.
         (Shape2::Outline(x), Shape2::Outline(y)) => x.pieces == y.pieces && x.fill == y.fill,
+        // Whole trees: a helical sweep's profile.
+        (Shape2::Empty, Shape2::Empty) => true,
+        (Shape2::Transform(x), Shape2::Transform(y)) => x.to_child == y.to_child && x.norm == y.norm && same2(&x.child, &y.child),
+        (Shape2::Union(x), Shape2::Union(y)) => x.kids.len() == y.kids.len() && x.kids.iter().zip(&y.kids).all(|(a, b)| same2(a, b)) && x.boxes == y.boxes,
+        (Shape2::Intersection(x), Shape2::Intersection(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same2(a, b)),
+        (Shape2::Difference(x), Shape2::Difference(y)) => same2(&x.0, &y.0) && same2(&x.1, &y.1),
         _ => false,
     }
 }
@@ -311,6 +331,9 @@ impl Tape {
                 let w = self.shape(map, div, Kind::Wedge { lo: s.lo, hi: s.hi, reflex: s.reflex });
                 self.push(Op::Sector(a, b, w))
             }
+            // One shape each, read in the node's frame (an orthogonal map: no divisor).
+            Solid::Spring(sp) => self.shape(map.then(&sp.frame), div, Kind::Spring(Arc::new((**sp).clone()))),
+            Solid::Helix(h) => self.shape(map.then(&h.frame), div, Kind::Helix(Arc::new((**h).clone()))),
             Solid::Transform(t) => self.solid(&t.child, map.then(&t.to_child), div * t.norm),
             Solid::Union(u) => self.union3(u, map, div),
             Solid::Intersection(kids) => {
@@ -535,6 +558,22 @@ mod tests {
             let src = std::fs::read_to_string(&path).unwrap();
             agrees(&src, 100_000);
         }
+    }
+
+    #[test]
+    fn helices() {
+        agrees_with(&isc_field::helix::specimen_solid(), "the helix specimen", 100_000);
+        agrees(
+            "difference() {
+                cylinder(h = 6, r = 4);
+                multmatrix([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 1], [0, 0, 0, 1]]) spring(r = 3, wire_r = 0.5, pitch = 1.5, turns = 2.5, start = 30);
+                spring(r = 1.5, wire_r = 0.3, pitch = -1, turns = 6, center = true);
+            }",
+            100_000,
+        );
+        // Two copies of one spring are the same shape.
+        let (a, b) = (Tape::new(&isc_field::helix::specimen_solid()), Tape::new(&isc_field::helix::specimen_solid()));
+        assert!(matches!(b.changes(&a), Changes::None));
     }
 
     #[test]

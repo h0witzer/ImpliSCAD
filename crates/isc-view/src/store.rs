@@ -428,6 +428,14 @@ fn region(e: i32, side: u32) -> u32 {
 }
 
 impl Store {
+/// The most bytes the brick atlas may take: ISC_ATLAS_MB megabytes, 256 by default (the
+/// device's own limits cap it further). A large, finely detailed surface can need more for
+/// its finest levels; 1024 made such a model render cleanly but crawled an integrated GPU,
+/// so more is opt-in.
+pub fn atlas_budget() -> u64 {
+    std::env::var("ISC_ATLAS_MB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m > 0).unwrap_or(256) << 20
+}
+
     /// A store for this model on the renderer's device, its atlas at most `budget` bytes.
     pub fn new(solid: Solid, device: wgpu::Device, queue: wgpu::Queue, adapter: String, budget: u64) -> Result<Store, String> {
         let model = Model::new(solid, Read::Cpu);

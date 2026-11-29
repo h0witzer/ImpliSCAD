@@ -89,7 +89,7 @@ pub fn shot(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32), read: Read) -
 fn shot_store(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32)) -> Result<Shot, String> {
     let (device, queue, adapter) = gpu::headless()?;
     let mut r = Renderer::new(device.clone(), queue.clone(), wgpu::TextureFormat::Rgba8Unorm);
-    let mut store = store::Store::new(solid, device, queue, adapter.clone(), 256 << 20)?;
+    let mut store = store::Store::new(solid, device, queue, adapter.clone(), store::Store::atlas_budget())?;
     let b = store.cache.bounds();
     if b.is_empty() {
         return Err("the model is empty".into());
@@ -131,7 +131,7 @@ fn shot_store(solid: Solid, cam: Option<Camera>, (w, h): (u32, u32)) -> Result<S
 pub fn drive(solid: Solid, (w, h): (u32, u32), steps: u32, factor: f64, turn: Option<(f64, f64)>) -> Result<Vec<String>, String> {
     let (device, queue, adapter) = gpu::headless()?;
     let mut r = Renderer::new(device.clone(), queue.clone(), wgpu::TextureFormat::Rgba8Unorm);
-    let mut store = store::Store::new(solid, device, queue, adapter.clone(), 256 << 20)?;
+    let mut store = store::Store::new(solid, device, queue, adapter.clone(), store::Store::atlas_budget())?;
     let b = store.cache.bounds();
     if b.is_empty() {
         return Err("the model is empty".into());

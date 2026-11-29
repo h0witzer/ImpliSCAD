@@ -5,7 +5,7 @@
 //! precision of zero), whose values go back through `patch`.
 
 use bytemuck::{Pod, Zeroable};
-use isc_field::geom::V3;
+use isc_field::geom::{Affine2, V2, V3};
 use isc_field::solid::Shape2;
 use isc_tape::{Kind, Lift, Op, Tape};
 
@@ -110,8 +110,69 @@ fn f(x: f64) -> f32 {
     }
 }
 
-/// The model's shapes as the kernel reads them, and their tables.
-fn pack(tape: &Tape) -> (Vec<ShapeG>, Vec<[f32; 4]>) {
+/// A plane shape's 2D map, divisor and kind (circle 5, rectangle 6, edges 7, outline 8)
+/// into its packed shape, its rows into the tables.
+fn plane(g: &mut ShapeG, map2: &Affine2, div2: f64, shape: &Shape2, table: &mut dyn FnMut(Vec<[f32; 4]>, &mut ShapeG)) {
+    g.p0 = [f(map2.m[0][0]), f(map2.m[0][1]), f(map2.t.x), f(div2)];
+    g.p1 = [f(map2.m[1][0]), f(map2.m[1][1]), f(map2.t.y), 0.0];
+    match shape {
+        Shape2::Circle { r } => {
+            g.k[0] = 5;
+            g.a[0] = f(*r);
+        }
+        Shape2::Rect { half } => {
+            g.k[0] = 6;
+            g.a = [f(half.x), f(half.y), 0.0, 0.0];
+        }
+        Shape2::Polygon(p) => {
+            g.k[0] = 7;
+            table(p.edges().map(|(a, b)| [f(a.x), f(a.y), f(b.x), f(b.y)]).collect(), g);
+        }
+        Shape2::Edges(e) => {
+            g.k[0] = 7;
+            table(e.edges.iter().map(|e| [f(e[0].x), f(e[0].y), f(e[1].x), f(e[1].y)]).collect(), g);
+        }
+        Shape2::Outline(o) => {
+            // Segments, quadratics, cubics, arcs, then ellipses (`isc_wgsl::outline_rows`):
+            // how many of the first four in a, of ellipses in d.y; d.z 1 for the even-odd rule.
+            g.k[0] = 8;
+            let (rows, [nl, nq, nc, na, ne]) = isc_wgsl::outline_rows(o);
+            g.a = [nl as f32, nq as f32, nc as f32, na as f32];
+            g.d[1] = ne as f32;
+            g.d[2] = (o.fill == isc_field::solid::Fill::EvenOdd) as u32 as f32;
+            table(rows.iter().map(|r| r.map(f)).collect(), g);
+        }
+        // The tape makes plane shapes of these five only.
+        _ => g.k[0] = 7,
+    }
+}
+
+/// A profile as one plane shape under its 2D maps (composed as isc_tape composes a plane
+/// shape's maps), or None where it is built from booleans.
+fn plane_leaf(s: &Shape2) -> Option<(&Shape2, Affine2, f64)> {
+    let mut map2 = Affine2 { m: [[1.0, 0.0], [0.0, 1.0]], t: V2::new(0.0, 0.0) };
+    let mut div2 = 1.0;
+    let mut s = s;
+    loop {
+        match s {
+            Shape2::Circle { .. } | Shape2::Rect { .. } | Shape2::Polygon(_) | Shape2::Edges(_) | Shape2::Outline(_) => return Some((s, map2, div2)),
+            Shape2::Transform(t) => {
+                // t.to_child after map2.
+                let (o, a) = (&t.to_child, map2);
+                let m = [[o.m[0][0] * a.m[0][0] + o.m[0][1] * a.m[1][0], o.m[0][0] * a.m[0][1] + o.m[0][1] * a.m[1][1]], [o.m[1][0] * a.m[0][0] + o.m[1][1] * a.m[1][0], o.m[1][0] * a.m[0][1] + o.m[1][1] * a.m[1][1]]];
+                let tt = Affine2 { m: o.m, t: V2::new(0.0, 0.0) }.apply(a.t);
+                map2 = Affine2 { m, t: V2::new(tt.x + o.t.x, tt.y + o.t.y) };
+                div2 *= t.norm;
+                s = &t.child;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The model's shapes as the kernel reads them, and their tables; an error for a shape the
+/// interpreter cannot read.
+fn pack(tape: &Tape) -> Result<(Vec<ShapeG>, Vec<[f32; 4]>), String> {
     let mut tables: Vec<[f32; 4]> = Vec::new();
     let shapes = tape
         .shapes
@@ -159,6 +220,21 @@ fn pack(tape: &Tape) -> (Vec<ShapeG>, Vec<[f32; 4]>) {
                     g.l0 = [f(lo.x), f(lo.y), f(hi.x), f(hi.y)];
                     g.a[0] = *reflex as u32 as f32;
                 }
+                Kind::Spring(sp) => {
+                    g.k[0] = 10;
+                    g.l0 = [f(sp.r), f(sp.wire), f(sp.p), f(sp.whole)];
+                    g.l1 = [f(sp.rem), 0.0, 0.0, 0.0];
+                }
+                Kind::Helix(h) => {
+                    // The profile as one plane shape under its 2D maps; lift 3.
+                    let (leaf, map2, div2) = plane_leaf(&h.field).ok_or("the viewer reads helical sweeps whose profile is one polygon, circle, rectangle or outline (under 2D maps); this one is built from booleans (planned)")?;
+                    g.k[1] = 3;
+                    let m = &h.map;
+                    g.l0 = [f(m.p), f(m.whole), f(m.rem), f(m.eps)];
+                    g.l1 = [f(m.rho_min), f(m.rho_max), f(m.zlo), f(m.zhi)];
+                    g.d[3] = f(m.grow);
+                    plane(&mut g, &map2, div2, leaf, &mut table);
+                }
                 Kind::Plane { lift, map2, div2, shape } => {
                     g.k[1] = match lift {
                         Lift::Xy => 0,
@@ -169,45 +245,13 @@ fn pack(tape: &Tape) -> (Vec<ShapeG>, Vec<[f32; 4]>) {
                             2
                         }
                     };
-                    g.p0 = [f(map2.m[0][0]), f(map2.m[0][1]), f(map2.t.x), f(*div2)];
-                    g.p1 = [f(map2.m[1][0]), f(map2.m[1][1]), f(map2.t.y), 0.0];
-                    match &**shape {
-                        Shape2::Circle { r } => {
-                            g.k[0] = 5;
-                            g.a[0] = f(*r);
-                        }
-                        Shape2::Rect { half } => {
-                            g.k[0] = 6;
-                            g.a = [f(half.x), f(half.y), 0.0, 0.0];
-                        }
-                        Shape2::Polygon(p) => {
-                            g.k[0] = 7;
-                            table(p.edges().map(|(a, b)| [f(a.x), f(a.y), f(b.x), f(b.y)]).collect(), &mut g);
-                        }
-                        Shape2::Edges(e) => {
-                            g.k[0] = 7;
-                            table(e.edges.iter().map(|e| [f(e[0].x), f(e[0].y), f(e[1].x), f(e[1].y)]).collect(), &mut g);
-                        }
-                        Shape2::Outline(o) => {
-                            // Segments, quadratics, cubics, arcs, then ellipses
-                            // (`isc_wgsl::outline_rows`): how many of the first four in a, of
-                            // ellipses in d.y; d.z 1 for the even-odd rule.
-                            g.k[0] = 8;
-                            let (rows, [nl, nq, nc, na, ne]) = isc_wgsl::outline_rows(o);
-                            g.a = [nl as f32, nq as f32, nc as f32, na as f32];
-                            g.d[1] = ne as f32;
-                            g.d[2] = (o.fill == isc_field::solid::Fill::EvenOdd) as u32 as f32;
-                            table(rows.iter().map(|r| r.map(f)).collect(), &mut g);
-                        }
-                        // The tape makes plane shapes of these five only.
-                        _ => g.k[0] = 7,
-                    }
+                    plane(&mut g, map2, *div2, shape, &mut table);
                 }
             }
-            g
+            Ok(g)
         })
-        .collect();
-    (shapes, tables)
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((shapes, tables))
 }
 
 /// A tape as the interpreter (field.wgsl) reads it: each instruction (code | register
@@ -351,7 +395,7 @@ impl GpuBake {
         if let Some(e) = pollster::block_on(scope.pop()) {
             return Err(format!("the bake kernel: {e}"));
         }
-        let (shapes, tables) = pack(tape);
+        let (shapes, tables) = pack(tape)?;
         let shapes = storage(&device, "shapes", bytemuck::cast_slice(&shapes));
         let tables = storage(&device, "tables", bytemuck::cast_slice(&tables));
         Ok(GpuBake { device, queue, pipeline, layout, patcher, patch_layout, shapes, tables, adapter })
@@ -506,7 +550,7 @@ mod tests {
     #[test]
     fn packed_tapes_read_as_the_tape() {
         let models = [include_str!("../../../tests/fixtures/bracket.csg"), include_str!("../../../tests/fixtures/holes-1000.csg")].map(|src| isc_field::read(src, &Default::default()).unwrap().solid);
-        for s in models.into_iter().chain([isc_field::sweep::specimen_solid()]) {
+        for s in models.into_iter().chain([isc_field::sweep::specimen_solid(), isc_field::helix::specimen_solid()]) {
             let t = Tape::new(&s);
             let b = s.bounds();
             let mut sc = Scratch::default();

@@ -101,6 +101,8 @@ impl Solid {
             }
             Solid::Twist(t) => twist_local(t, p),
             Solid::Sector(s) => sector_local(s, p),
+            Solid::Spring(s) => spring_local(s, p),
+            Solid::Helix(h) => helix_local(h, p),
             Solid::Polyhedron(m) => {
                 let (_, t, f) = m.nearest_feature(p);
                 // A face is a plane; an edge or vertex is read by its pseudo-normal, a plane
@@ -262,6 +264,80 @@ fn sector_local(s: &crate::solid::Sector, p: V3) -> Local {
         (v, Box::new(move || Local::of_value(v)))
     };
     lmax(vec![(s.shape.sd(q), &revolved), (wv, wedge.as_ref())])
+}
+
+/// A spring's surface at a point on it: the field is the least over the helix's points c of
+/// |p - c| - wire, so the surface there is the sphere about each nearest c (one, except where
+/// the wire meets itself), united (`lmin`). Read in the frame, carried back through it.
+fn spring_local(s: &crate::solid::Spring, p: V3) -> Local {
+    let q = s.frame.apply(p);
+    let mut near: Vec<V3> = Vec::new();
+    s.candidates(q, &mut |v| near.push(v));
+    let d = near.iter().map(|v| v.len()).fold(f64::INFINITY, f64::min);
+    let terms: Vec<(f64, Box<dyn Fn() -> Local>)> = near.into_iter().map(|v| (v.len(), Box::new(move || Local::surface(v)) as Box<dyn Fn() -> Local>)).collect();
+    let l = if d > 0.0 { lmin(terms.iter().map(|(v, f)| (*v, f.as_ref() as &dyn Fn() -> Local)).collect()) } else { Local::of_value(0.0) };
+    l.pull3(&s.frame)
+}
+
+/// A helical sweep's surface at a point on it (helix.rs), read from the solid's own
+/// structure: near p it is the union of the profile's copies through p's half plane
+/// (`lmin`), each the profile's shape lifted by the screw (a 2D normal (g_rho, g_zeta) is the
+/// 3D gradient g_rho e_rho + g_zeta (e_z - (b / rho) e_phi)) and cut by its slab of heights
+/// (`max(d, band)`), and a copy on an end's half plane cut by that half plane (`lmax`). The
+/// field's other terms (the clamp, the guard, the hull) change no sign at a zero of the
+/// solid's boundary, which lies at rho >= rho_min > 0 inside the hull.
+fn helix_local(h: &crate::solid::HelixSweep, p: V3) -> Local {
+    let m = &h.map;
+    let q = h.frame.apply(p);
+    let rho = q.x.hypot(q.y);
+    if rho == 0.0 {
+        return Local::of_value(0.0);
+    }
+    let phi = {
+        let a = q.y.atan2(q.x);
+        let a = if a < 0.0 { a + std::f64::consts::TAU } else { a };
+        if a >= std::f64::consts::TAU {
+            0.0
+        } else {
+            a
+        }
+    };
+    let (er, ep) = (V3::new(q.x / rho, q.y / rho, 0.0), V3::new(-q.y / rho, q.x / rho, 0.0));
+    let lift = move |g: V3| er * g.x + (V3::new(0.0, 0.0, 1.0) - ep * (m.b / rho)) * g.y;
+    let n = m.whole as i64;
+    let kmax = if phi <= m.rem { n } else { n - 1 };
+    let z0 = q.z - m.b * phi;
+    let mut terms: Vec<(f64, Box<dyn Fn() -> Local + '_>)> = Vec::new();
+    for k in 0..=kmax {
+        let z = m.zeta(z0, k);
+        let bd = m.band(z);
+        if bd > 0.0 {
+            continue;
+        }
+        let u = V2::new(rho, z);
+        let d = h.field.sd(u);
+        let dv = d.max(bd);
+        let (first, last) = (k == 0 && phi == 0.0, k == n && phi == m.rem);
+        let val = if first || last { dv.max(0.0) } else { dv };
+        let end = m.end;
+        let f: Box<dyn Fn() -> Local + '_> = Box::new(move || {
+            let copy = || h.field.local(u).lift(lift);
+            let band = || Local::surface(lift(V3::new(0.0, if z >= m.zhi { 1.0 } else { -1.0 }, 0.0)));
+            let start = || Local::surface(V3::new(0.0, -1.0, 0.0));
+            let stop = || Local::surface(V3::new(-end.y, end.x, 0.0));
+            let mut items: Vec<(f64, &dyn Fn() -> Local)> = vec![(d, &copy), (bd, &band)];
+            if first {
+                items.push((0.0, &start));
+            }
+            if last {
+                items.push((0.0, &stop));
+            }
+            lmax(items)
+        });
+        terms.push((val, f));
+    }
+    let l = if terms.is_empty() { Local::of_value(0.0) } else { lmin(terms.iter().map(|(v, f)| (*v, f.as_ref() as &dyn Fn() -> Local)).collect()) };
+    l.pull3(&h.frame)
 }
 
 /// A frustum's surface at a point on it (centered: z from -hh, radius r1, to hh, r2):
