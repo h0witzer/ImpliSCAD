@@ -84,7 +84,8 @@ pub fn solid(s: &Solid) -> Result<Call, String> {
             ],
             vec![],
         ),
-        Solid::Hull(h) => call("hull", vec![], operands3(&h.child)?),
+        // A sum's child is its operands' convex pieces, one each (`hull::sum_solids`).
+        Solid::Hull(h) => call(if h.convex.is_sum() { "minkowski" } else { "hull" }, vec![], operands3(&h.child)?),
         Solid::Transform(t) => call("multmatrix", vec![("m", matrix3(&t.to_parent))], vec![solid(&t.child)?]),
         Solid::Union(u) => call("union", vec![], u.kids.iter().map(solid).collect::<Result<_, _>>()?),
         Solid::Intersection(k) => call("intersection", vec![], k.iter().map(solid).collect::<Result<_, _>>()?),
@@ -115,7 +116,7 @@ pub fn shape(s: &Shape2) -> Result<Call, String> {
         // a polygon through points sampled on them, which is a different shape, and the
         // field file must read back to the same field bit for bit. So it is an error.
         Shape2::Outline(_) => return Err("the field file cannot hold text outlines: OpenSCAD's CSG grammar has no curves, and writing them as polygons would change the shape".into()),
-        Shape2::Hull(h) => call("hull", vec![], operands2(&h.child)?),
+        Shape2::Hull(h) => call(if h.convex.is_sum() { "minkowski" } else { "hull" }, vec![], operands2(&h.child)?),
         Shape2::Transform(t) => call("multmatrix", vec![("m", matrix2(&t.to_parent))], vec![shape(&t.child)?]),
         Shape2::Union(u) => call("union", vec![], u.kids.iter().map(shape).collect::<Result<_, _>>()?),
         Shape2::Intersection(k) => call("intersection", vec![], k.iter().map(shape).collect::<Result<_, _>>()?),

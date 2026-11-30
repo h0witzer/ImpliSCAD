@@ -187,6 +187,17 @@ fn cpu_only(s: &Shape) -> bool {
 /// Whether a brick's tape is baked on the GPU: it packs (`pack_tape`) and reads no shape the
 /// GPU leaves to the CPU. Otherwise the brick is read on the CPU and the caster gets no tape
 /// for it, so it is drawn from the cache alone.
+/// Whether a brick's tape reads one of a hull's aspects (`Tape::hull_aspects`): proven only
+/// to the tolerance its nodes are read to, so its nodes within that of zero go back to the
+/// CPU, which reads the hull itself there (`Tape::eval_ops_within`), to keep the sign.
+pub fn reads_aspects(tape: &Tape, ops: &[Op]) -> bool {
+    ops.iter().any(|op| match *op {
+        Op::Half(..) => true,
+        Op::Shape(k) => tape.aspect_of.get(k as usize).is_some_and(|&h| h != u32::MAX),
+        _ => false,
+    })
+}
+
 pub fn on_gpu(tape: &Tape, ops: &[Op]) -> bool {
     pack_tape(ops).is_some() && !ops.iter().any(|op| matches!(*op, Op::Shape(k) if cpu_only(&tape.shapes[k as usize])))
 }
@@ -300,7 +311,7 @@ pub fn pack_tape(ops: &[Op]) -> Option<Vec<[u32; 4]>> {
             Op::Min(a, b) | Op::Max(a, b) | Op::Extrude(a, b) => [Some(a), Some(b), None],
             Op::Sector(a, b, w) => [Some(a), Some(b), Some(w)],
             Op::Neg(a) => [Some(a), None, None],
-            Op::Const(_) | Op::Shape(_) | Op::Half(_) => [None, None, None],
+            Op::Const(_) | Op::Shape(_) | Op::Half(..) => [None, None, None],
         }
     };
     let mut last = vec![usize::MAX; ops.len()];
@@ -343,7 +354,7 @@ pub fn pack_tape(ops: &[Op]) -> Option<Vec<[u32; 4]>> {
             // The wedge's side's register in the constant's word.
             Op::Sector(..) => [6 | (dst << 8), ra, rb, rw],
             // The normal's octahedral coordinates and the offset.
-            Op::Half(h) => [7 | (dst << 8), h[0].to_bits(), h[1].to_bits(), h[2].to_bits()],
+            Op::Half(_, h) => [7 | (dst << 8), h[0].to_bits(), h[1].to_bits(), h[2].to_bits()],
         });
     }
     Some(out)

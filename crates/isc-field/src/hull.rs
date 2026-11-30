@@ -67,6 +67,10 @@ fn probe(_i: usize) {
     PROBE[_i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Within this times a set's size of its surface the carried reader (`Convex::sd_within`)
+/// may leave the sign to the zero rule.
+pub const SIGN: f64 = 1e-7;
+
 /// Splits per query before the bracket so far is used.
 const BUDGET: usize = 20_000;
 
@@ -89,6 +93,9 @@ pub struct Convex {
     /// Half its box's diagonal: the size the tolerance is relative to.
     pub scale: f64,
     pub bounds: Aabb,
+    /// Whether the set has an interior (its field reads below zero at its center): then
+    /// material lies right beside every point of its surface, which the zero rule uses.
+    pub interior: bool,
     /// The first patches of directions with their support points, where every query
     /// starts.
     seed: Vec<Patch>,
@@ -178,6 +185,22 @@ pub enum PartKind {
     /// A plane shape under `map2` in the (rho, z) half plane (rho >= 0), revolved about z
     /// through the whole turn or a wedge.
     Revolve { map2: Affine2, plane: Plane, wedge: Option<Wedge> },
+    /// A Minkowski sum (`minkowski`): each term the hull of its pieces, the support the sum
+    /// of the terms' supports. Terms hold no sums themselves (`minkowski::flatten`).
+    Sum(Arc<Vec<Vec<Part>>>),
+}
+
+/// The farthest point along d of the hull of the pieces.
+fn farthest(parts: &[Part], d: V3) -> V3 {
+    let mut best = (f64::NEG_INFINITY, V3::ZERO);
+    for part in parts {
+        let x = part.support(d);
+        let v = x.dot(d);
+        if v > best.0 {
+            best = (v, x);
+        }
+    }
+    best.1
 }
 
 /// A partial revolve's wedge (`sweep::Sector`): from `lo` counterclockwise to `hi`.
@@ -216,6 +239,11 @@ impl Convex {
     /// Whether two sets are the same: the same pieces, read the same way.
     pub fn same(&self, o: &Convex) -> bool {
         self.planar == o.planar && self.parts == o.parts
+    }
+
+    /// Whether the set is a Minkowski sum (`minkowski`), not a hull.
+    pub fn is_sum(&self) -> bool {
+        matches!(self.parts.as_slice(), [Part { kind: PartKind::Sum(_), .. }])
     }
 }
 
@@ -327,6 +355,7 @@ impl PartKind {
                 let q = map2.apply(plane.support(pull2(map2, V2::new(k, d.z))));
                 V3::new(q.x * u.x, q.x * u.y, q.y)
             }
+            PartKind::Sum(terms) => terms.iter().fold(V3::ZERO, |acc, t| acc + farthest(t, d)),
         }
     }
 }
@@ -464,8 +493,9 @@ fn meridian_parts(s: &Shape2, m2: &Affine2, wedge: Option<Wedge>, m: &Affine, ou
         Shape2::Empty => {}
         Shape2::Hull(h) => {
             for p in &h.convex.parts {
-                if let PartKind::Flat(pl) = &p.kind {
-                    out.push(Part { map: *m, kind: PartKind::Revolve { map2: then2(&unlift(&p.map), m2), plane: pl.clone(), wedge } });
+                match &p.kind {
+                    PartKind::Flat(pl) => out.push(Part { map: *m, kind: PartKind::Revolve { map2: then2(&unlift(&p.map), m2), plane: pl.clone(), wedge } }),
+                    _ => return Err(unsupported("a revolved 2D minkowski() sum")),
                 }
             }
         }
@@ -831,7 +861,7 @@ impl Ord for Queued {
 impl Convex {
     pub fn new(parts: Vec<Part>, planar: bool) -> Convex {
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut c = Convex { parts, planar, center: V3::ZERO, scale: 1.0, bounds: Aabb::EMPTY, seed: Vec::new(), id };
+        let mut c = Convex { parts, planar, center: V3::ZERO, scale: 1.0, bounds: Aabb::EMPTY, interior: false, seed: Vec::new(), id };
         c.measure();
         c.seed = if planar {
             let step = std::f64::consts::TAU / FIRST_ARCS as f64;
@@ -849,6 +879,8 @@ impl Convex {
             }
             out
         };
+        // Only the sign is wanted: the search stops once the ceiling is below zero.
+        c.interior = c.bracket_with(c.center, c.tol(), 0.0).1 < 0.0;
         c
     }
 
@@ -979,7 +1011,35 @@ impl Convex {
     /// matter for are proven again or split. The floor starts from the last point's best
     /// direction. The roots still cover every direction and every carried ceiling is still a
     /// bound, so the value is what a fresh search to `tol` would allow.
+    ///
+    /// The sign is proven except within `SIGN` times the size of the surface: a read that
+    /// stops at `tol` with neither sign proven (the point is within `tol` of the surface)
+    /// goes on to that finer tolerance, the carried tree making it cheap, and only where it
+    /// reads 0 there does the zero rule decide. (Not to `TOL`: on a sharp edge the field
+    /// peaks along an arc of directions, and rounding keeps every ceiling there a little
+    /// above the floor, so the search would run to its budget.) A point where some
+    /// direction already reads exactly zero lies on a supporting plane, never inside. On
+    /// the surface itself (a node of a grid that meets a face) the finer read could never
+    /// prove a sign, so the zero rule decides at once, as it does for any shape's exact
+    /// zero. The one cost: a point exactly on a face's plane but past the face's edge,
+    /// within `tol` of it, is outside and is read as the surface.
     pub fn sd_within(&self, p: V3, tol: f64, band: f64) -> f64 {
+        let fine = SIGN * self.scale;
+        let (mut floor, mut upper) = self.read_within(p, tol, band);
+        if floor < 0.0 && upper >= 0.0 && tol > fine {
+            (floor, upper) = self.read_within(p, fine, band);
+        }
+        if floor > 0.0 {
+            floor
+        } else if upper < 0.0 {
+            upper
+        } else {
+            0.0
+        }
+    }
+
+    /// The floor and the ceiling a carried read proves (`sd_within`).
+    fn read_within(&self, p: V3, tol: f64, band: f64) -> (f64, f64) {
         let tol = tol.max(self.tol());
         CARRIED.with(|cell| {
             let mut trees = cell.borrow_mut();
@@ -1009,14 +1069,7 @@ impl Convex {
                 upper = upper.max(self.visit(c, k, p, &mut floor, tol, band, &mut splits));
             }
             c.best = floor.1;
-            let upper = upper.max(floor.0);
-            if floor.0 > 0.0 {
-                floor.0
-            } else if upper < 0.0 {
-                upper
-            } else {
-                0.0
-            }
+            (floor.0, upper.max(floor.0))
         })
     }
 
@@ -1355,7 +1408,8 @@ pub fn round_cone(q: V3, r1: f64, r2: f64, h: f64) -> f64 {
 
 /// Hulls for the other crates' tests, with every kind of piece: a sphere, a turned and
 /// sheared box, a cone and a tetrahedron; a partial revolve of a circle and a tapered
-/// extrusion; an extruded 2D hull of a circle, a turned square and a triangle; and the hull
+/// extrusion; a Minkowski sum of a turned box, a cone and a ball; an extruded 2D hull of a
+/// circle, a turned square and a triangle; and the hull
 /// of an extruded outline (a cubic, a quadratic, an arc and an elliptical arc, and a
 /// triangle of segments) with that outline revolved; in a union under transforms.
 #[doc(hidden)]
@@ -1375,6 +1429,11 @@ pub fn specimen_solid() -> Solid {
                 rotate_extrude(angle = 120, start = 30) {} circle(r = 0.75);
                 {} linear_extrude(height = 2, center = false, scale = [0.5, 1.5]) square(size = [2, 1], center = true);
             }}
+            {} minkowski() {{
+                multmatrix([[0.36, -0.48, 0.8, 0], [0.8, 0.6, 0, 0], [-0.48, 0.64, 0.6, 0], [0, 0, 0, 1]]) cube(size = [2, 1, 3], center = true);
+                cylinder(h = 1, r1 = 0.5, r2 = 0.25, center = false);
+                sphere(r = 0.25);
+            }}
             {} linear_extrude(height = 2, center = false) hull() {{
                 {} circle(r = 1.5);
                 multmatrix([[0.8, -0.6, 0, 3], [0.6, 0.8, 0, 1], [0, 0, 1, 0], [0, 0, 0, 1]]) square(size = [2, 1], center = true);
@@ -1386,6 +1445,7 @@ pub fn specimen_solid() -> Solid {
         at(14.0, 0.0, 0.0),
         at(3.0, 0.0, 0.0),
         at(0.0, -3.0, 0.0),
+        at(8.0, -6.0, 0.0),
         at(0.0, 12.0, 0.0),
         at(-2.0, -1.0, 0.0)
     );
@@ -1409,6 +1469,9 @@ pub fn specimen_solid() -> Solid {
     let boxes = kids.iter().map(Solid::bounds).collect();
     Solid::Union(Box::new(Union::of3(kids, boxes)))
 }
+
+mod minkowski;
+pub use minkowski::{sum_shapes, sum_solids};
 
 #[cfg(test)]
 mod tests;

@@ -828,7 +828,10 @@ pub fn atlas_budget() -> u64 {
                 self.pool.release(slots[i]);
                 self.pool.take(slots[i], tapes[i].len()).unwrap_or(u32::MAX)
             }).collect();
-            let placed = self.bake.bake_into(&self.atlas, Some((&self.tapes, &at)), &o, &t, &s, h, clamp, self.resolve)?;
+            // A batch with bricks read as hulls' aspects sends back their nodes within the
+            // read tolerance of zero, where only the hulls' own reads prove the sign.
+            let resolve = if t.iter().any(|ops| crate::bake::reads_aspects(tape, ops)) { self.resolve + crate::cache::read_tol(clamp) } else { self.resolve };
+            let placed = self.bake.bake_into(&self.atlas, Some((&self.tapes, &at)), &o, &t, &s, h, clamp, resolve)?;
             self.stats.longest_bake = self.stats.longest_bake.max(tb.elapsed().as_secs_f64());
             // Nodes within single precision of zero: read again here, written back in place.
             let cache = &self.cache;

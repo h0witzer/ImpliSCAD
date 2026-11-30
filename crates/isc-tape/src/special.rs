@@ -91,7 +91,7 @@ impl Tape {
             // Every operation above the shapes is 1-Lipschitz in each operand, so a value's
             // error is at most its operands' largest.
             let e = match *op {
-                Op::Const(_) | Op::Shape(_) | Op::Half(_) => 0.0,
+                Op::Const(_) | Op::Shape(_) | Op::Half(..) => 0.0,
                 Op::Min(a, b) | Op::Max(a, b) | Op::Extrude(a, b) => s.err[a as usize].max(s.err[b as usize]),
                 Op::Neg(a) => s.err[a as usize],
                 Op::Sector(a, b, w) => s.err[a as usize].max(s.err[b as usize]).max(s.err[w as usize]),
@@ -112,7 +112,7 @@ impl Tape {
                         (v, v - r - e, v + r + e, e)
                     }
                 }
-                Op::Half(h) => {
+                Op::Half(_, h) => {
                     let v = crate::half(h, center);
                     (v, v - r, v + r, 0.0)
                 }
@@ -306,7 +306,7 @@ impl Tape {
     /// is zero, that shape reads zero too, and the point goes to the full rule.
     ///
     /// A hull's half-space (`Op::Half`) counts as such a shape: material lies on one side of
-    /// its plane.
+    /// its plane; so does a hull (or a Minkowski sum) with an interior, being convex.
     ///
     /// A union's box terms are not counted. A term is `max(operand, box)` and the box holds
     /// the operand. Where the operand reads zero too, every direction into the operand's
@@ -320,7 +320,7 @@ impl Tape {
         for (i, op) in ops.iter().enumerate() {
             let k = match *op {
                 Op::Shape(k) if !self.shapes[k as usize].bounding => k,
-                Op::Half(_) => u32::MAX,
+                Op::Half(..) => u32::MAX,
                 _ => continue,
             };
             if regs[i] == 0.0 {
@@ -345,9 +345,13 @@ impl Tape {
                     && match &**shape {
                         Shape2::Circle { r } => *r > 0.0,
                         Shape2::Rect { half } => half.x > 0.0 && half.y > 0.0,
+                        Shape2::Hull(h) => h.convex.interior,
                         _ => false,
                     }
             }
+            // A hull or Minkowski sum with an interior: convex, so material lies beside every
+            // point of its surface.
+            Kind::Hull(c) => c.interior,
             _ => false,
         };
         (solid && s.map.det() != 0.0 && s.div > 0.0).then_some(true)
@@ -362,13 +366,25 @@ impl Tape {
     /// (`Shape::sd_within`). min, max, negation and extrusion are monotone and 1-Lipschitz
     /// in each operand, so the result is within `tol` of the exact one where that is within
     /// `band`, and beyond `band` on the same side where that is.
+    ///
+    /// A hull's aspect (`Tape::hull_aspects`) is read in its place, proven to within the
+    /// same `tol`: so where the aspect reads more than `tol` from zero the hull reads on the
+    /// same side, and within it the hull itself is read, whose sign is proven. The aspects
+    /// never move the surface.
     pub fn eval_ops_within(&self, ops: &[Op], p: V3, regs: &mut Vec<f64>, tol: f64, band: f64) -> f64 {
         regs.clear();
+        let hull = |k: u32, v: f64| if v.abs() <= tol { self.shapes[k as usize].sd_within(p, tol, band) } else { v };
         for op in ops {
             let v = match *op {
                 Op::Const(c) => c,
-                Op::Shape(k) => self.shapes[k as usize].sd_within(p, tol, band),
-                Op::Half(h) => crate::half(h, p),
+                Op::Shape(k) => {
+                    let v = self.shapes[k as usize].sd_within(p, tol, band);
+                    match self.aspect_of.get(k as usize) {
+                        Some(&h) if h != u32::MAX => hull(h, v),
+                        _ => v,
+                    }
+                }
+                Op::Half(k, h) => hull(k, crate::half(h, p)),
                 Op::Min(a, b) => regs[a as usize].min(regs[b as usize]),
                 Op::Max(a, b) => regs[a as usize].max(regs[b as usize]),
                 Op::Neg(a) => -regs[a as usize],

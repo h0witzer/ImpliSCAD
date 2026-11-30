@@ -508,7 +508,30 @@ precision on the full model, exact zeros by the zero rule (M0).
   Next: aspects for 2D hulls (a circle, a half-plane), and bricks split into parts proven
   apart.
 - **`minkowski()`** with a convex operand, as a sweep. A sphere operand needs the exact
-  distance of a boolean result, which is the open problem below.
+  distance of a boolean result, which is the open problem below. *Convex operands done,
+  2026-11-29* (hull/minkowski.rs): a sum of convex sets is convex and its support is the sum
+  of theirs, so it is read exactly as a hull is, from one piece whose support is that sum
+  (`PartKind::Sum`), with everything hulls have: the exact search, the carried reader, the
+  viewer's CPU bricks and the half-space aspect on its faces. A sum distributes over
+  unions, so operands made of convex pieces under affine maps (spheres, boxes, cylinders,
+  convex polyhedra and polygons, circles, squares, hulls, straight or scaled extrusions of
+  those) give one convex sum per choice of a piece from each operand, their union the
+  node. Anything else is refused by name (a difference, an intersection, a revolve, an
+  outline, whose convexity is not checked), since reading it as its hull would be another
+  shape. A box plus a ball agrees with the box grown by the radius to 5e-12, inside too.
+  tests/fixtures/minkowski.scad first baked in 104 s: its faces lie on the grid, a tenth of
+  the nodes read exactly zero, and the full zero rule's normal search, on a sharp edge where
+  the field peaks along an arc of directions, ran to its budget (170 to 270 ms a node). A
+  hull or sum with an interior is convex, so material lies beside every point of its
+  surface and the tape's shortcut decides those nodes (`Convex::interior`,
+  `Tape::lone_zero`): 2.0 s, and the hull fixture 2.05 s (it had the same cost). The sign
+  near a hull's surface, which a read stopped at h / 256 used to leave to the zero rule
+  anywhere within that of the surface, is now proven to 1e-7 of the hull's size
+  (`hull::SIGN`), save at a point exactly on a face's plane within h / 256 past its edge;
+  and a brick's aspects never move it: where one reads within the tolerance of zero the
+  hull itself is read (`Tape::eval_ops_within`), and the GPU sends those nodes back to the
+  CPU (`bake::reads_aspects`). Next: the aspect a sum with a ball most needs, the other operand's own field less the
+  radius (exact for a convex set), so that a rounded box is read on the GPU.
 - **`offset()`** in 2D: exact for single primitives and polygons (the polygon's offset is
   the field's level set, with `delta` and `chamfer` as rules), and the same open problem for
   boolean results.

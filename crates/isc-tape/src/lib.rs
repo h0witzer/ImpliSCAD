@@ -61,11 +61,12 @@ pub enum Op {
     /// A partial revolve's choice (`isc_field::sweep::Sector`): the first operand where the
     /// third (the wedge's side) reads at or below zero, the second elsewhere.
     Sector(u32, u32, u32),
-    /// A hull's supporting half-space, put in its place over a region where it is proven to
-    /// read as the hull (`Tape::hull_aspects`): n . p - d in world coordinates, n given by
-    /// its octahedral coordinates (`oct_decode`), all three numbers in single precision as
-    /// the GPU reads them (the CPU reads the same numbers in double).
-    Half([f32; 3]),
+    /// A hull's supporting half-space, put in the place of hull shape k (the first number)
+    /// over a region where it is proven to read as the hull (`Tape::hull_aspects`):
+    /// n . p - d in world coordinates, n given by its octahedral coordinates
+    /// (`oct_decode`), all three numbers in single precision as the GPU reads them (the CPU
+    /// reads the same numbers in double).
+    Half(u32, [f32; 3]),
 }
 
 /// A unit direction's octahedral coordinates: its point on the octahedron
@@ -159,6 +160,8 @@ pub struct Tape {
     /// Each hull shape's aspects, by its number: shapes no instruction of `ops` reads, which
     /// a region's tape may read in the hull's place where that is proven (`hull_aspects`).
     pub aspects: HashMap<u32, Aspects>,
+    /// For each shape, the hull it is an aspect of (u32::MAX for none).
+    pub aspect_of: Vec<u32>,
 }
 
 /// What a hull shape may read as over a region (`Tape::hull_aspects`). Made for hulls under
@@ -394,6 +397,8 @@ impl Tape {
             }
             let push = |t: &mut Tape, map: Affine, div: f64, kind: Kind| {
                 t.shapes.push(Shape { map, div, kind, bounding: false });
+                t.aspect_of.resize(t.shapes.len(), u32::MAX);
+                t.aspect_of[t.shapes.len() - 1] = k as u32;
                 (t.shapes.len() - 1) as u32
             };
             // A piece's own field: its scale times its kind's at its map's inverse, read
@@ -443,6 +448,7 @@ impl Tape {
             }
             self.aspects.insert(k as u32, Aspects { parts, pairs, scale: s });
         }
+        self.aspect_of.resize(self.shapes.len(), u32::MAX);
     }
 
     /// `ops` (a tape made for the region of this center and radius) with each hull shape
@@ -462,7 +468,7 @@ impl Tape {
             let Some(a) = self.aspects.get(&k) else { continue };
             let sh = &self.shapes[k as usize];
             let Kind::Hull(c) = &sh.kind else { continue };
-            if let Some(new) = aspect(sh, c, a, center, radius, tol) {
+            if let Some(new) = aspect(k, sh, c, a, center, radius, tol) {
                 out.get_or_insert_with(|| ops.to_vec())[i] = new;
             }
         }
@@ -655,7 +661,7 @@ const IDENTITY2: Affine2 = Affine2 { m: [[1.0, 0.0], [0.0, 1.0]], t: V2::new(0.0
 
 /// What hull shape `sh` reads as over the region, if one of its aspects is proven
 /// (`Tape::hull_aspects`).
-fn aspect(sh: &Shape, c: &Convex, a: &Aspects, center: V3, radius: f64, tol: f64) -> Option<Op> {
+fn aspect(k: u32, sh: &Shape, c: &Convex, a: &Aspects, center: V3, radius: f64, tol: f64) -> Option<Op> {
     let s = a.scale;
     let (m, rho, tol_h) = (sh.map.apply(center), radius * s, tol * s);
     let n = c.lead(m, 1e-3 * tol_h);
@@ -674,7 +680,7 @@ fn aspect(sh: &Shape, c: &Convex, a: &Aspects, center: V3, radius: f64, tol: f64
         // The offset's rounding, and the hair between nw and M^T nh / s.
         let err = (d32 as f64 - d).abs() + 1e-14 * (d.abs() + center.abs().max_comp() + radius);
         if err < 0.5 * tol && c.holds_half(nh, m, rho, tol_h - err * s) {
-            return Some(Op::Half([e[0], e[1], d32]));
+            return Some(Op::Half(k, [e[0], e[1], d32]));
         }
     }
     let ranked = c.ranked(n);
@@ -845,6 +851,7 @@ mod aspect_tests {
     /// where a hull is read as one of its aspects (`Tape::hull_aspects`), the region's tape
     /// gives the full tape's value clamped to the window, to the tolerance, all through the
     /// region; each kind of aspect is used; and the half-spaces read as the GPU reads them.
+    /// A Minkowski sum is read the same way (its faces as half-spaces).
     #[test]
     fn hull_aspects_hold() {
         let at = |x: f64, y: f64, z: f64| format!("multmatrix([[1, 0, 0, {x}], [0, 1, 0, {y}], [0, 0, 1, {z}], [0, 0, 0, 1]])");
@@ -865,6 +872,7 @@ mod aspect_tests {
                 {} hull() {{ {plate} }}
                 {} hull() {{ cube(size = 8, center = true); {} sphere(r = 3); }}
                 {} hull() {{ {} sphere(r = 3); {} sphere(r = 1.5); }}
+                {} minkowski() {{ cube(size = [20, 12, 6], center = true); sphere(r = 2); }}
             }}",
             at(60.0, 0.0, 0.0),
             at(0.0, 50.0, 0.0),
@@ -872,10 +880,11 @@ mod aspect_tests {
             at(60.0, 50.0, 0.0),
             at(-6.0, 0.0, 0.0),
             at(6.0, 1.0, 0.0),
+            at(0.0, -50.0, 0.0),
         );
         let s = isc_field::read(&src, &isc_field::Options::default()).unwrap().solid;
         let t = Tape::new(&s);
-        assert_eq!(t.aspects.len(), 4);
+        assert_eq!(t.aspects.len(), 5);
         let bb = s.bounds();
         let results: Vec<([usize; 4], f64)> = (0..96u64)
             .into_par_iter()
@@ -910,7 +919,7 @@ mod aspect_tests {
                     };
                     for op in &a {
                         match *op {
-                            Op::Half(_) => counts[0] += 1,
+                            Op::Half(..) => counts[0] += 1,
                             Op::Shape(k) if matches!(t.shapes[k as usize].kind, Kind::RoundCone { .. }) => counts[2] += 1,
                             Op::Shape(k) if t.aspects.values().any(|x| x.parts.contains(&Some(k))) => counts[1] += 1,
                             _ => {}

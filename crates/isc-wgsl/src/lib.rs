@@ -12,7 +12,7 @@
 use std::fmt::Write;
 
 use isc_field::geom::{Affine, Affine2, V2, V3};
-use isc_field::hull::{Convex, PartKind, Plane};
+use isc_field::hull::{Convex, Part, PartKind, Plane};
 use isc_field::solid::{Fill, HelixSweep, Outline, Piece, Polyhedron, Shape2, Solid};
 
 /// The functions an outline's field reads (outline.wgsl): the distance to quadratic and
@@ -69,12 +69,32 @@ fn plane_rows(pl: &Plane) -> (u32, [f64; 4], Vec<[f64; 4]>) {
 /// piece's), a revolve's 2D map's rows (m00, m01, t0) and (m10, m11, t1), its wedge's
 /// directions and then (whether it has one, whether it is reflex), and its points or outline
 /// pieces. Kinds: 0 sphere, 1 cuboid, 2 frustum, 3 points, 4 + a plane piece's kind laid
-/// flat, 8 + it revolved.
+/// flat, 8 + it revolved, 16 a Minkowski sum (its header's third number the terms; its
+/// extra rows, for each term, a row holding its pieces' count and then those pieces).
 pub fn hull_rows(c: &Convex) -> Vec<[f64; 4]> {
     let mut rows = Vec::new();
     for part in &c.parts {
+        part_rows(part, &mut rows);
+    }
+    rows
+}
+
+fn part_rows(part: &Part, rows: &mut Vec<[f64; 4]>) {
+    {
         let none2 = Affine2 { m: [[1.0, 0.0], [0.0, 1.0]], t: V2::new(0.0, 0.0) };
+        let mut terms = 0.0;
         let (kind, a, map2, wedge, extra) = match &part.kind {
+            PartKind::Sum(ts) => {
+                let mut extra = Vec::new();
+                for t in ts.iter() {
+                    extra.push([t.len() as f64, 0.0, 0.0, 0.0]);
+                    for p in t {
+                        part_rows(p, &mut extra);
+                    }
+                }
+                terms = ts.len() as f64;
+                (16, [0.0; 4], none2, None, extra)
+            }
             PartKind::Sphere { r } => (0, [*r, 0.0, 0.0, 0.0], none2, None, Vec::new()),
             PartKind::Cuboid { half } => (1, [half.x, half.y, half.z, 0.0], none2, None, Vec::new()),
             PartKind::Frustum { h, r1, r2 } => (2, [*h, *r1, *r2, 0.0], none2, None, Vec::new()),
@@ -89,7 +109,7 @@ pub fn hull_rows(c: &Convex) -> Vec<[f64; 4]> {
             }
         };
         let m = &part.map;
-        rows.push([kind as f64, extra.len() as f64, 0.0, 0.0]);
+        rows.push([kind as f64, extra.len() as f64, terms, 0.0]);
         for r in 0..3 {
             rows.push([m.m[r][0], m.m[r][1], m.m[r][2], [m.t.x, m.t.y, m.t.z][r]]);
         }
@@ -105,7 +125,6 @@ pub fn hull_rows(c: &Convex) -> Vec<[f64; 4]> {
         }
         rows.extend(extra);
     }
-    rows
 }
 
 /// An outline's pieces as rows of four numbers, grouped by kind so a kernel needs no tag:

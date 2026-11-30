@@ -55,8 +55,10 @@ about the model is moved.
 is read as an intended polygon, such as a hex nut's `cylinder($fn = 6)`, and is built the
 way OpenSCAD builds it.
 
-**Not yet:** `minkowski`, `offset`, `projection` and `surface`. Each one stops with an
-error naming what is missing and where it is planned ([docs/ROADMAP.md](docs/ROADMAP.md)).
+**Not yet:** `offset`, `projection` and `surface`, and `minkowski` of operands that are
+not unions of convex pieces (a difference, a revolve, a shape whose convexity is not
+checked). Each one stops with an error naming what is missing and where it is planned
+([docs/ROADMAP.md](docs/ROADMAP.md)).
 
 Measured on a laptop (AMD Radeon iGPU, Vulkan) with a 200 x 125 x 5 mm plate less 1,000
 holes (`tests/fixtures/holes-1000.csg`):

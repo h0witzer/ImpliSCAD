@@ -442,6 +442,87 @@ fn aspects_hold() {
     });
 }
 
+/// `minkowski()` with convex operands against closed forms: a convex set plus a ball is the
+/// set grown by the radius (its field less the radius, inside too), balls' radii add, and a
+/// square plus a circle is the rounded rectangle; mixed operands against the dual.
+#[test]
+fn minkowski_sums() {
+    let s = read(&format!("minkowski() {{ cube(size = [6, 4, 3], center = true); {} sphere(r = 0.7); }}", at(0.5, -0.25, 1.0)));
+    assert!(s.exact());
+    let c = hull_of(&s);
+    assert!(c.is_sum());
+    let w = check(c, 3000, 11, 1e-11 * c.scale, |p| cuboid(p - V3::new(0.5, -0.25, 1.0), V3::new(3.0, 2.0, 1.5)) - 0.7, "box and ball");
+    eprintln!("box and ball: worst {w:e}");
+
+    let s = read("minkowski() { cylinder(h = 4, r1 = 2, r2 = 1, center = false); sphere(r = 0.5); }");
+    let c = hull_of(&s);
+    let w = check(c, 3000, 12, 1e-11 * c.scale, |p| Solid::Frustum { h: 4.0, r1: 2.0, r2: 1.0 }.sd(p) - 0.5, "cone and ball");
+    eprintln!("cone and ball: worst {w:e}");
+
+    // A sum of a sum is one sum of three terms.
+    let s = read("minkowski() { minkowski() { cube(size = 2, center = true); sphere(r = 0.3); } sphere(r = 0.2); }");
+    let c = hull_of(&s);
+    match &c.parts[0].kind {
+        PartKind::Sum(t) => assert_eq!(t.len(), 3),
+        other => panic!("{other:?}"),
+    }
+    check(c, 2000, 13, 1e-11 * c.scale, |p| cuboid(p, V3::new(1.0, 1.0, 1.0)) - 0.5, "sum of a sum");
+
+    // A turned box and a cone, translated: against the dual.
+    let s = read(&format!(
+        "minkowski() {{ multmatrix([[0.36, -0.48, 0.8, 1], [0.8, 0.6, 0, 0], [-0.48, 0.64, 0.6, 2], [0, 0, 0, 1]]) cube(size = [2, 1, 3], center = true); {} cylinder(h = 2, r1 = 1, r2 = 0, center = false); }}",
+        at(0.0, 1.0, -1.0)
+    ));
+    let w = check_dual(hull_of(&s), 300, 14, "turned box and cone");
+    eprintln!("turned box and cone: worst {w:e} above the dual");
+
+    // In the plane: a square and a circle, extruded.
+    let s = read("linear_extrude(height = 2, center = false) minkowski() { square(size = [4, 2], center = true); circle(r = 0.5); }");
+    let c = plane_hull(&s);
+    assert!(c.is_sum() && c.planar);
+    check(c, 3000, 15, 1e-11 * c.scale, |p| Shape2::Rect { half: V2::new(2.0, 1.0) }.sd(V2::new(p.x, p.y)) - 0.5, "rounded rectangle");
+
+    // A union distributes: two boxes and a ball are two rounded boxes. Outside, the nearer
+    // one's field; inside, material.
+    let s = read(&format!("minkowski() {{ union() {{ {} cube(size = 2, center = true); {} cube(size = 2, center = true); }} sphere(r = 0.5); }}", at(-3.0, 0.0, 0.0), at(3.0, 0.0, 0.0)));
+    let mut r = rng(16);
+    for _ in 0..500 {
+        let p = V3::new(12.0 * r() - 6.0, 4.0 * r() - 2.0, 4.0 * r() - 2.0);
+        let want = (cuboid(p - V3::new(-3.0, 0.0, 0.0), V3::new(1.0, 1.0, 1.0)) - 0.5).min(cuboid(p - V3::new(3.0, 0.0, 0.0), V3::new(1.0, 1.0, 1.0)) - 0.5);
+        let got = s.sd(p);
+        assert_eq!(got < 0.0, want < 0.0, "at {p:?}: {got} for {want}");
+        if want > 0.0 {
+            assert!((got - want).abs() <= 1e-10, "at {p:?}: {got} for {want}");
+        }
+    }
+
+    // Operands that are not convex pieces are refused by name.
+    for (src, word) in [
+        ("minkowski() { difference() { cube(size = 2); sphere(r = 1); } sphere(r = 1); }", "a difference"),
+        ("minkowski() { polygon(points = [[0, 0], [4, 0], [4, 4], [2, 1], [0, 4]], paths = [[0, 1, 2, 3, 4]]); circle(r = 1); }", "a polygon that is not convex"),
+        ("minkowski() { rotate_extrude() multmatrix([[1, 0, 0, 3], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]) circle(r = 1); sphere(r = 1); }", "a rotate_extrude"),
+    ] {
+        let e = crate::read(src, &Options::default()).unwrap_err();
+        assert!(e.contains("minkowski()") && e.contains(word), "{e}");
+    }
+    // One operand is itself; an empty child is left out, as OpenSCAD leaves out children
+    // with no geometry.
+    let a = read("minkowski() { cube(size = 2); }");
+    assert!(matches!(a, Solid::Cuboid { .. } | Solid::Transform(_)));
+    let b = read("minkowski() { cube(size = 2); group(); }");
+    assert_eq!(b.sd(V3::new(3.0, 0.5, 0.5)), a.sd(V3::new(3.0, 0.5, 0.5)));
+
+    // Written out as minkowski() of the pieces, and read back to the same field.
+    let s = read(&format!("minkowski() {{ union() {{ cube(size = 2); {} sphere(r = 1); }} {} cylinder(h = 1, r1 = 0.5, r2 = 0.5, center = false); }}", at(4.0, 0.0, 0.0), at(0.0, 0.0, 1.0)));
+    let text = crate::write::field_file(&s, "t").unwrap();
+    assert!(text.contains("minkowski()"), "{text}");
+    let back = read(&text);
+    for _ in 0..100 {
+        let p = V3::new(8.0 * r() - 2.0, 4.0 * r() - 2.0, 4.0 * r() - 1.0);
+        assert_eq!(back.sd(p), s.sd(p));
+    }
+}
+
 #[test]
 #[ignore]
 fn timing() {
@@ -612,4 +693,59 @@ fn bake_bench_threads() {
     let all: f64 = std::thread::scope(|sc| chunks.iter().map(|ch| sc.spawn(|| ch.iter().map(read_brick).sum::<f64>())).collect::<Vec<_>>().into_iter().map(|j| j.join().unwrap()).sum());
     let multi = t.elapsed().as_secs_f64();
     eprintln!("one thread {:.2} us a node; {threads} threads {:.2} us a node of wall time ({:.2} per thread) ({one} {all})", single * 1e6 / n, multi * 1e6 / n, multi * 1e6 * threads as f64 / n);
+}
+
+/// `bake_bench_fixture` for tests/fixtures/minkowski.scad's sums, and what the full zero rule
+/// costs at their exact zeros (nodes on faces placed on the grid).
+#[test]
+#[ignore]
+fn bake_bench_minkowski() {
+    let sums = [
+        ("box and ball", "minkowski() { cube(size = [20, 12, 6], center = true); sphere(r = 2); }".to_string()),
+        ("plate and cylinder", "minkowski() { cube(size = [20, 12, 4], center = true); cylinder(h = 2, r1 = 3, r2 = 3, center = true); }".to_string()),
+        ("square and circle", "linear_extrude(height = 6, center = false) minkowski() { square(size = [20, 8], center = true); circle(r = 3); }".to_string()),
+        ("turned box and cone", "minkowski() { multmatrix([[0.6124, -0.3536, 0.7071, 0], [0.6124, 0.6124, -0.5, 0], [-0.5, 0.7071, 0.5, 0], [0, 0, 0, 1]]) cube(size = [10, 4, 6], center = true); cylinder(h = 4, r1 = 3, r2 = 0, center = false); }".to_string()),
+    ];
+    let h = 0.25;
+    let clamp = h * 3f64.sqrt();
+    let tol = h / 256.0;
+    let side = 8.0 * h;
+    for (label, src) in sums {
+        let s = read(&src);
+        let b = s.bounds();
+        let mut r = rng(5);
+        let mut bricks = Vec::new();
+        while bricks.len() < 20 {
+            let p = b.min + V3::new(b.size().x * r(), b.size().y * r(), b.size().z * r());
+            let o = V3::new((p.x / side).floor() * side, (p.y / side).floor() * side, (p.z / side).floor() * side);
+            if s.sd(o + V3::new(side, side, side) * 0.5).abs() < side * 0.87 {
+                bricks.push(o);
+            }
+        }
+        let nodes: Vec<V3> = bricks.iter().flat_map(|&o| (0..729).map(move |n| o + V3::new((n % 9) as f64, ((n / 9) % 9) as f64, (n / 81) as f64) * h)).collect();
+        let (c, plane) = match &s {
+            Solid::Hull(x) => (&x.convex, false),
+            Solid::Extrude { shape, .. } => match &**shape {
+                Shape2::Hull(x) => (&x.convex, true),
+                _ => panic!(),
+            },
+            _ => panic!(),
+        };
+        let at2 = |p: V3| if plane { V3::new(p.x, p.y, 0.0) } else { p };
+        for x in &PROBE {
+            x.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        let t = std::time::Instant::now();
+        let _got: Vec<f64> = nodes.iter().map(|&p| c.sd_within(at2(p), tol, clamp)).collect();
+        let us = t.elapsed().as_secs_f64() * 1e6 / nodes.len() as f64;
+        let n = nodes.len() as f64;
+        let g: Vec<f64> = (0..6).map(|i| PROBE[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / n).collect();
+        eprintln!("{label}: {us:.2} us a node; visits {:.1}, bounds {:.2}, tie solves {:.2}, part supports {:.1}, splits {:.2}", g[4], g[0], g[1], g[2], g[3]);
+        let zeros: Vec<V3> = nodes.iter().copied().filter(|&p| c.sd_within(at2(p), tol, clamp) == 0.0).collect();
+        let t = std::time::Instant::now();
+        for &p in zeros.iter().take(50) {
+            let _ = s.inside(p);
+        }
+        eprintln!("  {} exact zeros of {}; the zero rule {:.2} ms each", zeros.len(), nodes.len(), t.elapsed().as_secs_f64() * 1e3 / zeros.len().clamp(1, 50) as f64);
+    }
 }

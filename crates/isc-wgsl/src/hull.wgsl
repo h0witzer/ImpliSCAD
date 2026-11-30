@@ -139,9 +139,42 @@ fn isc_hull_plane(kind: u32, base: u32, n: u32, d: vec2<f32>) -> vec2<f32> {
     return best;
 }
 
-// The piece at `base` (its header row: kind, extra rows) at its farthest along d, in the
-// hull's frame (isc_field::hull::Part::support).
+// The piece at `base`: a sum's (kind 16) or any other's.
 fn isc_hull_part(base: u32, d: vec3<f32>) -> vec3<f32> {
+    let h = isc_hull_row(base);
+    if (u32(h.x) != 16u) {
+        return isc_hull_basic(base, d);
+    }
+    // A Minkowski sum (isc_field::hull::PartKind::Sum): after its nine rows, each term's
+    // header (its pieces' count) and its pieces; the farthest of each term's pieces, summed,
+    // under the sum's map.
+    let m0 = isc_hull_row(base + 1u);
+    let m1 = isc_hull_row(base + 2u);
+    let m2 = isc_hull_row(base + 3u);
+    let dl = m0.xyz * d.x + m1.xyz * d.y + m2.xyz * d.z;
+    var x = vec3<f32>(0.0);
+    var at = base + 9u;
+    for (var t = 0u; t < u32(h.z); t++) {
+        let count = u32(isc_hull_row(at).x);
+        at += 1u;
+        var best = vec3<f32>(0.0);
+        var bv = -3.4e38;
+        for (var i = 0u; i < count; i++) {
+            let q = isc_hull_basic(at, dl);
+            if (dot(q, dl) > bv) {
+                bv = dot(q, dl);
+                best = q;
+            }
+            at += 9u + u32(isc_hull_row(at).y);
+        }
+        x += best;
+    }
+    return vec3<f32>(dot(m0.xyz, x) + m0.w, dot(m1.xyz, x) + m1.w, dot(m2.xyz, x) + m2.w);
+}
+
+// The piece at `base` (its header row: kind, extra rows) at its farthest along d, in the
+// hull's frame (isc_field::hull::Part::support), for every kind but a sum.
+fn isc_hull_basic(base: u32, d: vec3<f32>) -> vec3<f32> {
     let h = isc_hull_row(base);
     let kind = u32(h.x);
     let n = u32(h.y);

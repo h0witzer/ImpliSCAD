@@ -475,6 +475,9 @@ self.stored(t, ops, p, clamp, regs)
             if let (Some((g, resolve)), false) = (self.src.gpu_bake(), gpu.is_empty()) {
                 let origins: Vec<V3> = gpu.iter().map(|&i| first(todo[i])).collect();
                 let ts: Vec<&[Op]> = gpu.iter().map(|&i| tapes[&todo[i]].as_slice()).collect();
+                // Bricks read as hulls' aspects: their nodes near zero back to the CPU
+                // (`bake::reads_aspects`).
+                let resolve = if ts.iter().any(|ops| crate::bake::reads_aspects(t, ops)) { resolve + read_tol(clamp) } else { resolve };
                 if let Ok(baked) = g.bake(&origins, &ts, h, clamp, resolve) {
                     report.bricks_gpu = gpu.len();
                     let done: Vec<(Brick, usize)> = gpu
@@ -718,7 +721,8 @@ mod tests {
     /// GPU bricks against CPU bricks of the same tapes. A brick that still reads a hull is
     /// read on the CPU in both caches, each to `read_tol` (its carried search stops where
     /// that is settled, which depends on the points read before), so two reads of a node may
-    /// differ by twice that.
+    /// differ by twice that; the sign is the same everywhere (aspects included:
+    /// `bake::reads_aspects`).
     fn gpu_bricks_match(s: isc_field::Solid, levels: &[i32]) {
         let gpu = Cache::new(Model::new(s.clone(), crate::source::Read::Gpu));
         if gpu.src.gpu_bake().is_none() {
@@ -746,7 +750,12 @@ mod tests {
                         let bk = [x, y, z];
                         for n in 0..NODES {
                             let (vg, vc) = (g.node(bk, n).unwrap_or_else(|| whole(&g, bk)), c.node(bk, n).unwrap_or_else(|| whole(&c, bk)));
-                            assert_eq!(vg < 0.0, vc < 0.0, "the sign at brick {bk:?} node {n} (e {e}): GPU {vg}, CPU {vc}");
+                            // A hull's read leaves the sign to the zero rule within
+                            // `isc_field::hull::SIGN` of its size of its surface, and at a
+                            // point on a face's plane within the read tolerance past its edge
+                            // (`Convex::sd_within`): there two reads may differ.
+                            let gray = read_tol(clamp) + 1.5 * clamp / 32767.0;
+                            assert!((vg < 0.0) == (vc < 0.0) || (hulls && vg.abs() <= gray && vc.abs() <= gray), "the sign at brick {bk:?} node {n} (e {e}): GPU {vg}, CPU {vc}");
                             assert!((vg - vc).abs() <= tol, "brick {bk:?} node {n} (e {e}): GPU {vg}, CPU {vc}");
                             compared += 1;
                         }

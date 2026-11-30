@@ -199,7 +199,7 @@ fn run() -> Result<(), String> {
                 ops[match op {
                     isc_tape::Op::Const(_) => 0,
                     // A model's tape has no half-spaces; a region's may (`Tape::hull_aspects`).
-                    isc_tape::Op::Shape(_) | isc_tape::Op::Half(_) => 1,
+                    isc_tape::Op::Shape(_) | isc_tape::Op::Half(..) => 1,
                     isc_tape::Op::Min(..) => 2,
                     isc_tape::Op::Max(..) => 3,
                     isc_tape::Op::Neg(_) => 4,
