@@ -11,12 +11,12 @@
 // within the tolerance of the best floor. Outside the value is the floor, inside the
 // ceiling: never larger in magnitude than the distance.
 
-const ISC_HULL_TOL: f32 = 1e-5;
 const ISC_HULL_EPS: f32 = 1.1920929e-7;
-const ISC_HULL_STACK: u32 = 40u;
+// Pending patches: a word and a ceiling each.
+const ISC_HULL_STACK: u32 = 48u;
 // Splits per point before the bracket so far is used: a fixed bound on the work, so a
 // dispatch's time is bounded too (a display driver resets a GPU busy too long).
-const ISC_HULL_SPLITS: u32 = 48u;
+const ISC_HULL_SPLITS: u32 = 96u;
 
 fn isc_hull_sgn(x: f32) -> f32 {
     return select(1.0, -1.0, x < 0.0);
@@ -474,132 +474,217 @@ fn isc_hull_fields(a: ptr<function, array<vec3<f32>, 5>>, k: u32, c: vec3<f32>, 
     return n;
 }
 
+// One half-space field L / N, L = c.x + c.y u + c.z v, at (u, v) clamped into the square b.
+fn isc_hull_fval(c: vec3<f32>, b: vec4<f32>, u0: f32, v0: f32) -> f32 {
+    let u = select(clamp(u0, b.x, b.y), b.x, u0 != u0);
+    let v = select(clamp(v0, b.z, b.w), b.z, v0 != v0);
+    return (c.x + c.y * u + c.z * v) * inverseSqrt(1.0 + u * u + v * v);
+}
+
+// One field's maximum over the square b: at its own candidates (the corners, its peak, its
+// best point along each edge). Straight-line code on one vec3, so it stays in registers.
+fn isc_hull_fmax(c: vec3<f32>, b: vec4<f32>) -> f32 {
+    var m = max(max(isc_hull_fval(c, b, b.x, b.z), isc_hull_fval(c, b, b.y, b.z)), max(isc_hull_fval(c, b, b.y, b.w), isc_hull_fval(c, b, b.x, b.w)));
+    if (c.x > 0.0) {
+        m = max(m, isc_hull_fval(c, b, c.y / c.x, c.z / c.x));
+    }
+    m = max(m, isc_hull_fval(c, b, b.x, isc_hull_crit(c.x + c.y * b.x, c.z, 1.0 + b.x * b.x, 0.0, 1.0)));
+    m = max(m, isc_hull_fval(c, b, b.y, isc_hull_crit(c.x + c.y * b.y, c.z, 1.0 + b.y * b.y, 0.0, 1.0)));
+    m = max(m, isc_hull_fval(c, b, isc_hull_crit(c.x + c.z * b.z, c.y, 1.0 + b.z * b.z, 0.0, 1.0), b.z));
+    m = max(m, isc_hull_fval(c, b, isc_hull_crit(c.x + c.z * b.w, c.y, 1.0 + b.w * b.w, 0.0, 1.0), b.w));
+    return m;
+}
+
+// n . a's maximum over the arc [b.x, b.y] (in the plane): at a's own angle if on the arc, else
+// the nearer end.
+fn isc_hull_amax(a: vec3<f32>, b: vec4<f32>) -> f32 {
+    let half = 0.5 * (b.y - b.x);
+    let mid = 0.5 * (b.x + b.y);
+    let tau = 6.283185307179586;
+    let t = atan2(a.y, a.x);
+    let off = t - mid - tau * round((t - mid) / tau);
+    let s = mid + clamp(off, -half, half);
+    return cos(s) * a.x + sin(s) * a.y;
+}
+
 // A patch's floor (with its direction in xyz) and ceiling, given the best floor so far.
 struct IscHullBound {
     floor: vec4<f32>,
     ceiling: f32,
 };
 
+// The patch b of face f (or the arc b, in the plane): the support points along its center and
+// corners, the floor among g there, and a ceiling. The common case, where each field's own
+// maximum already settles it, is straight-line code; only where it does not are the fields
+// merged and their ties solved (`isc_hull_ceiling`, `isc_hull_ceiling2`).
 fn isc_hull_bound(p: vec3<f32>, first: u32, parts: u32, f: u32, b: vec4<f32>, best: f32, tol: f32, planar: bool) -> IscHullBound {
-    var dirs: array<vec3<f32>, 5>;
-    var k = 5u;
-    var theta = 0.0;
+    var d0: vec3<f32>;
+    var d1: vec3<f32>;
+    var d2: vec3<f32>;
+    var d3 = vec3<f32>(0.0);
+    var d4 = vec3<f32>(0.0);
     if (planar) {
-        k = 3u;
         let mid = 0.5 * (b.x + b.y);
-        dirs[0] = vec3<f32>(cos(mid), sin(mid), 0.0);
-        dirs[1] = vec3<f32>(cos(b.x), sin(b.x), 0.0);
-        dirs[2] = vec3<f32>(cos(b.y), sin(b.y), 0.0);
-        theta = 0.5 * (b.y - b.x);
+        d0 = vec3<f32>(cos(mid), sin(mid), 0.0);
+        d1 = vec3<f32>(cos(b.x), sin(b.x), 0.0);
+        d2 = vec3<f32>(cos(b.y), sin(b.y), 0.0);
     } else {
-        dirs[0] = isc_hull_dir(f, 0.5 * (b.x + b.y), 0.5 * (b.z + b.w));
-        dirs[1] = isc_hull_dir(f, b.x, b.z);
-        dirs[2] = isc_hull_dir(f, b.y, b.z);
-        dirs[3] = isc_hull_dir(f, b.y, b.w);
-        dirs[4] = isc_hull_dir(f, b.x, b.w);
-        for (var j = 1u; j < 5u; j++) {
-            theta = max(theta, 2.0 * asin(min(0.5 * length(dirs[j] - dirs[0]), 1.0)));
-        }
+        d0 = isc_hull_dir(f, 0.5 * (b.x + b.y), 0.5 * (b.z + b.w));
+        d1 = isc_hull_dir(f, b.x, b.z);
+        d2 = isc_hull_dir(f, b.y, b.z);
+        d3 = isc_hull_dir(f, b.y, b.w);
+        d4 = isc_hull_dir(f, b.x, b.w);
     }
-    var a: array<vec3<f32>, 5>;
+    let a0 = p - isc_hull_support(first, parts, d0);
+    let a1 = p - isc_hull_support(first, parts, d1);
+    let a2 = p - isc_hull_support(first, parts, d2);
+    var a3 = vec3<f32>(0.0);
+    var a4 = vec3<f32>(0.0);
     var out: IscHullBound;
-    out.floor = vec4<f32>(dirs[0], -3.4e38);
-    for (var j = 0u; j < k; j++) {
-        a[j] = p - isc_hull_support(first, parts, dirs[j]);
-        let g = dot(dirs[j], a[j]);
-        if (g > out.floor.w) {
-            out.floor = vec4<f32>(dirs[j], g);
-        }
+    out.floor = vec4<f32>(d0, dot(d0, a0));
+    if (dot(d1, a1) > out.floor.w) {
+        out.floor = vec4<f32>(d1, dot(d1, a1));
     }
-    let n = isc_hull_fields(&a, k, dirs[0], theta);
-    let enough = max(best, out.floor.w) + tol;
+    if (dot(d2, a2) > out.floor.w) {
+        out.floor = vec4<f32>(d2, dot(d2, a2));
+    }
+    var scale = max(length(a0), max(length(a1), length(a2)));
+    var first_ceiling = 0.0;
     if (planar) {
-        out.ceiling = isc_hull_ceiling2(b, a, n, enough);
+        first_ceiling = min(isc_hull_amax(a0, b), min(isc_hull_amax(a1, b), isc_hull_amax(a2, b)));
     } else {
-        out.ceiling = isc_hull_ceiling(f, b, a, n, enough);
+        a3 = p - isc_hull_support(first, parts, d3);
+        a4 = p - isc_hull_support(first, parts, d4);
+        if (dot(d3, a3) > out.floor.w) {
+            out.floor = vec4<f32>(d3, dot(d3, a3));
+        }
+        if (dot(d4, a4) > out.floor.w) {
+            out.floor = vec4<f32>(d4, dot(d4, a4));
+        }
+        scale = max(scale, max(length(a3), length(a4)));
+        let ax = isc_hull_axes(f);
+        let l = mat3x3<f32>(ax[0], ax[1], ax[2]);
+        let c0 = vec3<f32>(dot(a0, l[0]), dot(a0, l[1]), dot(a0, l[2]));
+        let c1 = vec3<f32>(dot(a1, l[0]), dot(a1, l[1]), dot(a1, l[2]));
+        let c2 = vec3<f32>(dot(a2, l[0]), dot(a2, l[1]), dot(a2, l[2]));
+        let c3 = vec3<f32>(dot(a3, l[0]), dot(a3, l[1]), dot(a3, l[2]));
+        let c4 = vec3<f32>(dot(a4, l[0]), dot(a4, l[1]), dot(a4, l[2]));
+        first_ceiling = min(min(isc_hull_fmax(c0, b), isc_hull_fmax(c1, b)), min(min(isc_hull_fmax(c2, b), isc_hull_fmax(c3, b)), isc_hull_fmax(c4, b)));
+    }
+    first_ceiling += 16.0 * ISC_HULL_EPS * scale;
+    let enough = max(best, out.floor.w) + tol;
+    if (first_ceiling <= enough) {
+        out.ceiling = first_ceiling;
+        return out;
+    }
+    // The fields' ties: merged first, as on the CPU (`isc_field::hull::fields`).
+    var a = array<vec3<f32>, 5>(a0, a1, a2, a3, a4);
+    var theta = 0.5 * (b.y - b.x);
+    if (!planar) {
+        theta = 2.0 * asin(min(0.5 * max(max(length(d1 - d0), length(d2 - d0)), max(length(d3 - d0), length(d4 - d0))), 1.0));
+    }
+    let n = isc_hull_fields(&a, select(5u, 3u, planar), d0, theta);
+    if (planar) {
+        out.ceiling = min(first_ceiling, isc_hull_ceiling2(b, a, n, enough));
+    } else {
+        out.ceiling = min(first_ceiling, isc_hull_ceiling(f, b, a, n, enough));
     }
     return out;
 }
 
-// The hull's field at p: `parts` pieces from row `first`, its size (`Convex::scale`), and
-// whether it is a 2D hull read in the plane (p.z = 0).
-fn isc_hull(p: vec3<f32>, first: u32, parts: u32, scale: f32, planar: bool) -> f32 {
-    let tol = ISC_HULL_TOL * scale;
-    var sf: array<u32, ISC_HULL_STACK>;
-    var sb: array<vec4<f32>, ISC_HULL_STACK>;
-    var sc: array<f32, ISC_HULL_STACK>;
+// A patch as one word: face (3 bits), level (5), and its row and column on that level (12
+// each); in the plane, level (5) and the arc's number (27).
+fn isc_hull_patch(id: u32, planar: bool) -> vec4<f32> {
+    let level = (id >> 24u) & 31u;
+    let k = f32(1u << level);
+    if (planar) {
+        let w = 6.283185307179586 / (4.0 * k);
+        let i = f32(id & 0xffffffu);
+        return vec4<f32>(i * w, (i + 1.0) * w, 0.0, 0.0);
+    }
+    let w = 2.0 / k;
+    let i = f32((id >> 12u) & 4095u);
+    let j = f32(id & 4095u);
+    return vec4<f32>(-1.0 + i * w, -1.0 + (i + 1.0) * w, -1.0 + j * w, -1.0 + (j + 1.0) * w);
+}
+
+// The hull's field at p to `tol` (absolute), and only until it is proven beyond `band`
+// (isc_field::hull::Convex::sd_within): `parts` pieces from row `first`, its size, and whether
+// it is a 2D hull read in the plane (p.z = 0). Depth first, the highest ceiling first, on a
+// stack of words; the work is capped (`ISC_HULL_SPLITS`), past which the bracket so far is
+// used, a bound on the right side.
+fn isc_hull_within(p: vec3<f32>, first: u32, parts: u32, scale: f32, planar: bool, tol_in: f32, band: f32) -> f32 {
+    // Single precision cannot settle a bracket much under this.
+    let tol = max(tol_in, 2e-6 * scale);
+    var ids: array<u32, ISC_HULL_STACK>;
+    var tops: array<f32, ISC_HULL_STACK>;
     var sp = 0u;
     var floor = -3.4e38;
     var closed = -3.4e38;
-    var splits = 0u;
-    let seeds = select(6u, 8u, planar);
-    for (var i = 0u; i < seeds; i++) {
-        var b = vec4<f32>(-1.0, 1.0, -1.0, 1.0);
-        if (planar) {
-            b = vec4<f32>(f32(i), f32(i + 1u), 0.0, 0.0) * (6.283185307179586 / 8.0);
-        }
-        let r = isc_hull_bound(p, first, parts, i, b, floor, tol, planar);
+    let roots = select(6u, 4u, planar);
+    for (var i = 0u; i < roots; i++) {
+        // Level 0: a whole face (its row and column 0), or a quarter of the circle.
+        let id = select(i << 29u, i, planar);
+        let r = isc_hull_bound(p, first, parts, i, isc_hull_patch(id, planar), floor, tol, planar);
         floor = max(floor, r.floor.w);
-        sf[sp] = i;
-        sb[sp] = b;
-        sc[sp] = r.ceiling;
+        ids[sp] = id;
+        tops[sp] = r.ceiling;
         sp += 1u;
     }
+    var splits = 0u;
     loop {
         if (sp == 0u) {
             break;
         }
         sp -= 1u;
-        let f = sf[sp];
-        let b = sb[sp];
-        let c = sc[sp];
-        if (c <= floor + tol) {
+        let id = ids[sp];
+        let c = tops[sp];
+        if (c <= floor + tol || floor > band || c < -band) {
             closed = max(closed, c);
             continue;
         }
-        let width = b.y - b.x;
-        if (width < 4.0 * ISC_HULL_EPS * (1.0 + abs(b.x)) || sp + 4u > ISC_HULL_STACK || splits >= ISC_HULL_SPLITS) {
-            // Too small to split in single precision, or the work is spent: its ceiling
-            // stands.
+        let level = (id >> 24u) & 31u;
+        if (level >= 12u || sp + 4u > ISC_HULL_STACK || splits >= ISC_HULL_SPLITS) {
+            // Too fine to split, or the work is spent: its ceiling stands.
             closed = max(closed, c);
             continue;
         }
         splits += 1u;
-        // The children, pushed so the highest ceiling is read next.
-        var kb: array<vec4<f32>, 4>;
+        let f = id >> 29u;
+        var kid: array<u32, 4>;
         var kc: array<f32, 4>;
         var nk = 4u;
-        let um = 0.5 * (b.x + b.y);
-        let vm = 0.5 * (b.z + b.w);
         if (planar) {
             nk = 2u;
-            kb[0] = vec4<f32>(b.x, um, 0.0, 0.0);
-            kb[1] = vec4<f32>(um, b.y, 0.0, 0.0);
+            let i = id & 0xffffffu;
+            for (var q = 0u; q < 2u; q++) {
+                kid[q] = ((level + 1u) << 24u) | (2u * i + q);
+            }
         } else {
-            kb[0] = vec4<f32>(b.x, um, b.z, vm);
-            kb[1] = vec4<f32>(um, b.y, b.z, vm);
-            kb[2] = vec4<f32>(um, b.y, vm, b.w);
-            kb[3] = vec4<f32>(b.x, um, vm, b.w);
+            let i = (id >> 12u) & 4095u;
+            let j = id & 4095u;
+            for (var q = 0u; q < 4u; q++) {
+                kid[q] = (f << 29u) | ((level + 1u) << 24u) | ((2u * i + (q & 1u)) << 12u) | (2u * j + (q >> 1u));
+            }
         }
-        for (var i = 0u; i < nk; i++) {
-            let r = isc_hull_bound(p, first, parts, f, kb[i], floor, tol, planar);
+        for (var q = 0u; q < nk; q++) {
+            let r = isc_hull_bound(p, first, parts, f, isc_hull_patch(kid[q], planar), floor, tol, planar);
             floor = max(floor, r.floor.w);
-            kc[i] = r.ceiling;
+            kc[q] = r.ceiling;
         }
-        for (var i = 0u; i < nk; i++) {
-            // Lowest first, so the highest is on top.
+        // Lowest first, so the highest is on top.
+        for (var q = 0u; q < nk; q++) {
             var lo = 0u;
-            for (var j = 1u; j < nk - i; j++) {
-                if (kc[j] < kc[lo]) {
-                    lo = j;
+            for (var t = 1u; t < nk - q; t++) {
+                if (kc[t] < kc[lo]) {
+                    lo = t;
                 }
             }
-            sf[sp] = f;
-            sb[sp] = kb[lo];
-            sc[sp] = kc[lo];
+            ids[sp] = kid[lo];
+            tops[sp] = kc[lo];
             sp += 1u;
-            kb[lo] = kb[nk - i - 1u];
-            kc[lo] = kc[nk - i - 1u];
+            kid[lo] = kid[nk - q - 1u];
+            kc[lo] = kc[nk - q - 1u];
         }
     }
     let upper = max(closed, floor);
@@ -607,4 +692,9 @@ fn isc_hull(p: vec3<f32>, first: u32, parts: u32, scale: f32, planar: bool) -> f
         return floor;
     }
     return select(0.0, upper, upper < 0.0);
+}
+
+// The hull's field at p to 1e-5 of its size.
+fn isc_hull(p: vec3<f32>, first: u32, parts: u32, scale: f32, planar: bool) -> f32 {
+    return isc_hull_within(p, first, parts, scale, planar, 1e-5 * scale, 3.4e38);
 }

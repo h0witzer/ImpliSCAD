@@ -161,6 +161,11 @@ pub fn clamp_of(h: f64) -> f64 {
     h * 3f64.sqrt()
 }
 
+/// The tolerance a node's value is read to, h / 256 (`Cache::stored`).
+pub fn read_tol(clamp: f64) -> f64 {
+    clamp / (256.0 * 3f64.sqrt())
+}
+
 /// Where a level of cells of side `h` lies: on the grid of bricks that starts a cell below
 /// the box's low corner, at most `n` bricks a side, centered on `at` as nearly as the box
 /// allows. Returns the first node, the bricks along each axis, and whether the level spans
@@ -323,6 +328,10 @@ impl<S: FieldSource> Cache<S> {
             // Each box of bricks [a, a + size), grown by the clamp: decided whole when its
             // field stays beyond the clamp, and, with a tape, given the tape made for it
             // (`isc_tape::Tape::specialize`: settled is decided, as the bound alone decides).
+            // A brick's own tape reads each hull as one of its aspects where that is proven
+            // over the brick (`isc_tape::Tape::hull_aspects`), to the tolerance its nodes are
+            // read to (`stored`), so that the brick is baked on the GPU. Proven over the
+            // brick's own cube, not grown: its tape is read only at its nodes and cells.
             let decided: Vec<(f64, f64, BoxTape)> = boxes
                 .par_iter()
                 .map_init(Scratch::default, |sc, (a, ops)| {
@@ -333,7 +342,15 @@ impl<S: FieldSource> Cache<S> {
                         (Some(t), Some(ops)) => match t.specialize(ops, (p + q) * 0.5, r, clamp, sc) {
                             Special::Above => (f64::INFINITY, f64::INFINITY, None),
                             Special::Below => (f64::NEG_INFINITY, f64::NEG_INFINITY, None),
-                            Special::Ops(o) => (-clamp, clamp, Some(Arc::new(o))),
+                            Special::Ops(o) => {
+                                let o = if size == 1 && !t.aspects.is_empty() {
+                                    let own = 0.5 * 3f64.sqrt() * side * (1.0 + 1e-9);
+                                    t.hull_aspects(&o, (p + q) * 0.5, own, read_tol(clamp)).unwrap_or(o)
+                                } else {
+                                    o
+                                };
+                                (-clamp, clamp, Some(Arc::new(o)))
+                            }
                         },
                         _ => {
                             let v = self.src.sd((p + q) * 0.5);
@@ -385,7 +402,7 @@ impl<S: FieldSource> Cache<S> {
         // whose own error on a curved surface is near h / 32, so nodes read to h / 256 sit an
         // order below what the cache can show. (The 16-bit step, a 32767th of the clamp, is
         // the storage's resolution, not an accuracy the picture can use.)
-        let v = t.eval_ops_within(ops, p, regs, clamp / (256.0 * 3f64.sqrt()), clamp);
+        let v = t.eval_ops_within(ops, p, regs, read_tol(clamp), clamp);
         quantize(v, clamp, || t.lone_zero(ops, regs).unwrap_or_else(|| self.src.inside(p)))
     }
 
@@ -674,6 +691,34 @@ mod tests {
         gpu_bricks_match(isc_field::helix::specimen_solid(), &[-3, -2]);
     }
 
+    /// The same for hulls: their bricks read as half-spaces, pieces' own fields and round
+    /// cones on the GPU (`isc_tape::Tape::hull_aspects`) agree with the CPU's reads of the
+    /// same tapes, and the rest are read on the CPU in both.
+    #[test]
+    fn gpu_hull_bricks_are_the_cpu_bricks() {
+        let at = |x: f64, y: f64, z: f64| format!("multmatrix([[1, 0, 0, {x}], [0, 1, 0, {y}], [0, 0, 1, {z}], [0, 0, 0, 1]])");
+        let mut corners = String::new();
+        for k in 0..8 {
+            let s = |b: usize, v: f64| if k & b == 0 { -v } else { v };
+            corners += &format!("{} sphere(r = 1.5);", at(s(1, 4.0), s(2, 3.0), s(4, 1.5)));
+        }
+        let src = format!(
+            "union() {{
+                hull() {{ {corners} }}
+                {} hull() {{ {} cylinder(h = 2, r1 = 2, r2 = 2, center = false); {} cylinder(h = 2, r1 = 2, r2 = 2, center = false); cube(size = [3, 3, 4], center = true); }}
+            }}",
+            at(0.0, 10.0, 0.0),
+            at(-4.0, 0.0, 0.0),
+            at(4.0, 1.0, 0.0),
+        );
+        let s = isc_field::read(&src, &isc_field::Options::default()).unwrap().solid;
+        gpu_bricks_match(s, &[-4, -3]);
+    }
+
+    /// GPU bricks against CPU bricks of the same tapes. A brick that still reads a hull is
+    /// read on the CPU in both caches, each to `read_tol` (its carried search stops where
+    /// that is settled, which depends on the points read before), so two reads of a node may
+    /// differ by twice that.
     fn gpu_bricks_match(s: isc_field::Solid, levels: &[i32]) {
         let gpu = Cache::new(Model::new(s.clone(), crate::source::Read::Gpu));
         if gpu.src.gpu_bake().is_none() {
@@ -688,7 +733,8 @@ mod tests {
             let ((g, rep), (c, _)) = (gpu.level(e, lo, nb), cpu.level(e, lo, nb));
             assert!(rep.bricks_gpu > 0);
             let clamp = clamp_of(g.h);
-            let tol = 3.0 * clamp / 32767.0 + 1e-6 * scale;
+            let hulls = cpu.src.tape().is_some_and(|t| !t.aspects.is_empty());
+            let tol = 3.0 * clamp / 32767.0 + 1e-6 * scale + if hulls { 2.0 * read_tol(clamp) } else { 0.0 };
             let whole = |lv: &Level, bk: [i64; 3]| match lv.map[(bk[0] + nb[0] * (bk[1] + nb[1] * bk[2])) as usize] {
                 SOLID => -clamp,
                 _ => clamp,

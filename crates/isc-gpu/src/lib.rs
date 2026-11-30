@@ -292,6 +292,9 @@ mod tests {
         eprintln!("first dispatch (1 point): {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
         let t = std::time::Instant::now();
         let mut gpu = k.values(&pts[..64]).unwrap();
+        eprintln!("first 64-point probe: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        let t = std::time::Instant::now();
+        k.values(&pts[..64]).unwrap();
         let probe = t.elapsed().as_secs_f64();
         let batch = ((0.03 / (probe / 64.0)) as usize).clamp(64, 4096);
         eprintln!("hulls on {}: 64 points in {:.1} ms; batches of {batch}", k.adapter, probe * 1e3);

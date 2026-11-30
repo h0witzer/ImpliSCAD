@@ -180,9 +180,10 @@ pub fn drive(solid: Solid, (w, h): (u32, u32), steps: u32, factor: f64, turn: Op
         }
         let s = store.stats;
         out.push(format!(
-            "step {step}: full detail in {:.2} s ({frames} frames), {} bricks baked, {} found baked; plan {:.0} ms; longest frame while sharpening {:.0} ms, longest step on the GPU {:.0} ms (a frame in the window waits at most about their sum; here, steps and frames in turn, {:.0} ms between frames); {} levels, finest {} mm",
+            "step {step}: full detail in {:.2} s ({frames} frames), {} bricks baked ({} on the CPU), {} found baked; plan {:.0} ms; longest frame while sharpening {:.0} ms, longest step on the GPU {:.0} ms (a frame in the window waits at most about their sum; here, steps and frames in turn, {:.0} ms between frames); {} levels, finest {} mm",
             t0.elapsed().as_secs_f64(),
             s.baked - before.baked,
+            s.on_cpu - before.on_cpu,
             s.reused - before.reused,
             plan * 1e3,
             frame * 1e3,

@@ -878,9 +878,10 @@ pub fn atlas_budget() -> u64 {
                         Brick::Solid => Res::Solid,
                         Brick::Words(w) => {
                             self.bake.write(&self.atlas, slots[i], &w);
-                            // Its tape is too long for the GPU or reads a hull
-                            // (`bake::on_gpu`): none for the caster, which draws it from
-                            // the cache.
+                            // Its tape is too long for the GPU or still reads a hull (one
+                            // not proven to read as one of its aspects over the brick:
+                            // `bake::on_gpu`): none for the caster, which draws it from the
+                            // cache.
                             self.pool.release(slots[i]);
                             self.queue.write_buffer(&self.tapes, slots[i] as u64 * 16, &[0u8; 16]);
                             Res::Slot(if positive(&w) { slots[i] | POSITIVE } else { slots[i] })

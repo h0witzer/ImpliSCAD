@@ -486,8 +486,27 @@ precision on the full model, exact zeros by the zero rule (M0).
   by the most n . (p - a) over its patch, so whole regions of directions stay set aside and a
   node on a curve needs 2 to 4 fresh bounds; the specializer reads hulls the same way, with
   the error carried through its intervals. 3.6 million reads at 1 to 2 us of wall time each
-  (16 threads on 8 cores, memory-bound): seconds, not a fraction of one. Next: the search on
-  the GPU, from support points precomputed per patch, in registers, in small batches.
+  (16 threads on 8 cores, memory-bound): seconds, not a fraction of one. *The search on the
+  GPU, 2026-11-29, measured and set aside:* rewritten to keep the common bound in registers
+  (hull.wgsl, run only in small timed batches), 64 points took about 390 ms; a build counting
+  its work showed about 25 tie solves per hull per point, since the cheap bound cannot close
+  where the field peaks on a kink, which is most of a hull's surface. *Then aspects:* over a
+  brick the hull's field is usually a simpler one, proven on the CPU per brick by the same
+  search with p ranging over the brick's ball (`Convex::holds_parts`, `Convex::holds_half`):
+  one piece's own field, two spheres' round cone (`Kind::RoundCone`), or one supporting
+  half-space (`Op::Half`, single precision as the GPU reads it, its rounding taken from the
+  tolerance). The brick's tape reads that instead and the brick is baked on the GPU
+  (`Tape::hull_aspects`, called by the cache's descent). Proven fields agree with the full
+  search to 1e-11 in the tests. The fixture at 1200 x 700 (one level, h = 0.25 mm, so a
+  brick's ball is 1.7 mm across against 2 to 4 mm radii) moves 1,647 of 4,995 hull bricks to
+  the GPU: 5.3 to 5.5 s against 7.6 to 8.9 s, interleaved. The rest are where a brick spans a
+  face and a curve (no single aspect holds; a half-space is a lower bound and a piece an
+  upper one, so the two cannot be combined by min or max), 2D hulls (no aspects yet), and
+  corners. Found on the way: the carried reader had no split budget and descended fresh
+  patches in arbitrary order, so an exact read peaking on a kink could split without end;
+  it now bounds fresh children before descending and stops at `BUDGET`, as `bracket` does.
+  Next: aspects for 2D hulls (a circle, a half-plane), and bricks split into parts proven
+  apart.
 - **`minkowski()`** with a convex operand, as a sweep. A sphere operand needs the exact
   distance of a boolean result, which is the open problem below.
 - **`offset()`** in 2D: exact for single primitives and polygons (the polygon's offset is

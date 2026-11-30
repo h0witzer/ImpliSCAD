@@ -91,7 +91,7 @@ impl Tape {
             // Every operation above the shapes is 1-Lipschitz in each operand, so a value's
             // error is at most its operands' largest.
             let e = match *op {
-                Op::Const(_) | Op::Shape(_) => 0.0,
+                Op::Const(_) | Op::Shape(_) | Op::Half(_) => 0.0,
                 Op::Min(a, b) | Op::Max(a, b) | Op::Extrude(a, b) => s.err[a as usize].max(s.err[b as usize]),
                 Op::Neg(a) => s.err[a as usize],
                 Op::Sector(a, b, w) => s.err[a as usize].max(s.err[b as usize]).max(s.err[w as usize]),
@@ -111,6 +111,10 @@ impl Tape {
                     } else {
                         (v, v - r - e, v + r + e, e)
                     }
+                }
+                Op::Half(h) => {
+                    let v = crate::half(h, center);
+                    (v, v - r, v + r, 0.0)
                 }
                 Op::Min(a, b) => {
                     let (a, b) = (a as usize, b as usize);
@@ -301,6 +305,9 @@ impl Tape {
     /// passes one operand through near p where its wedge's side is not zero; where the side
     /// is zero, that shape reads zero too, and the point goes to the full rule.
     ///
+    /// A hull's half-space (`Op::Half`) counts as such a shape: material lies on one side of
+    /// its plane.
+    ///
     /// A union's box terms are not counted. A term is `max(operand, box)` and the box holds
     /// the operand. Where the operand reads zero too, every direction into the operand's
     /// material enters the box's and every direction out of the box leaves the operand, so
@@ -308,22 +315,30 @@ impl Tape {
     /// the operand reads above zero, the term is the operand near p (and it cannot read below
     /// zero on its box's surface). Either way the box changes nothing at p.
     pub fn lone_zero(&self, ops: &[Op], regs: &[f64]) -> Option<bool> {
+        // The zero shape's number, or u32::MAX for a half-space.
         let mut zero = None;
         for (i, op) in ops.iter().enumerate() {
-            if let Op::Shape(k) = *op {
-                if regs[i] == 0.0 && !self.shapes[k as usize].bounding {
-                    if zero.is_some() {
-                        return None;
-                    }
-                    zero = Some(k);
+            let k = match *op {
+                Op::Shape(k) if !self.shapes[k as usize].bounding => k,
+                Op::Half(_) => u32::MAX,
+                _ => continue,
+            };
+            if regs[i] == 0.0 {
+                if zero.is_some() {
+                    return None;
                 }
+                zero = Some(k);
             }
+        }
+        if zero? == u32::MAX {
+            return Some(true);
         }
         let s = &self.shapes[zero? as usize];
         let solid = match &s.kind {
             Kind::Sphere { r } => *r > 0.0,
             Kind::Cuboid { half } => half.x > 0.0 && half.y > 0.0 && half.z > 0.0,
             Kind::Frustum { h, r1, r2 } => *h > 0.0 && r1.max(*r2) > 0.0,
+            Kind::RoundCone { h, r1, r2 } => *h > 0.0 && r1.max(*r2) > 0.0,
             Kind::Slab { h } => *h > 0.0,
             Kind::Plane { lift: Lift::Xy, map2, shape, .. } => {
                 map2.det() != 0.0
@@ -353,6 +368,7 @@ impl Tape {
             let v = match *op {
                 Op::Const(c) => c,
                 Op::Shape(k) => self.shapes[k as usize].sd_within(p, tol, band),
+                Op::Half(h) => crate::half(h, p),
                 Op::Min(a, b) => regs[a as usize].min(regs[b as usize]),
                 Op::Max(a, b) => regs[a as usize].max(regs[b as usize]),
                 Op::Neg(a) => -regs[a as usize],

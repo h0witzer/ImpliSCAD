@@ -65,6 +65,29 @@ fn frustum(p: vec3<f32>, hh: f32, r1: f32, r2: f32) -> f32 {
     return s * sqrt(min(dot(ca, ca), dot(cb, cb)));
 }
 
+// The hull of two balls, of radius r1 about the origin and r2 about (0, 0, h)
+// (isc_field::hull::round_cone).
+fn round_cone(p: vec3<f32>, h: f32, r1: f32, r2: f32) -> f32 {
+    let b = (r1 - r2) / h;
+    let a = sqrt(max(1.0 - b * b, 0.0));
+    let rho = length(p.xy);
+    let k = a * p.z - b * rho;
+    if (k < 0.0) {
+        return length(vec2<f32>(rho, p.z)) - r1;
+    }
+    if (k > a * h) {
+        return length(vec2<f32>(rho, p.z - h)) - r2;
+    }
+    return a * rho + b * p.z - r1;
+}
+
+// The unit direction with these octahedral coordinates (isc_tape::oct_decode).
+fn oct(e: vec2<f32>) -> vec3<f32> {
+    let z = 1.0 - abs(e.x) - abs(e.y);
+    let t = max(-z, 0.0);
+    return normalize(vec3<f32>(select(e.x + t, e.x - t, e.x >= 0.0), select(e.y + t, e.y - t, e.y >= 0.0), z));
+}
+
 fn extrude(d: f32, wz: f32) -> f32 {
     return min(max(d, wz), 0.0) + length(max(vec2<f32>(d, wz), vec2<f32>(0.0)));
 }
@@ -279,6 +302,9 @@ fn shape_sd(k: u32, p: vec3<f32>) -> f32 {
         case 10u: {
             v = isc_spring(q, s.l0, s.l1.x);
         }
+        case 11u: {
+            v = round_cone(q, s.a.x, s.a.y, s.a.z);
+        }
         default: {
             if (s.k.y == 3u) {
                 return helix_sweep(s, q) / s.d.x;
@@ -323,6 +349,10 @@ fn field(first: u32, n: u32, p: vec3<f32>) -> f32 {
             }
             case 5u: {
                 v = extrude(reg[op.y], reg[op.z]);
+            }
+            case 7u: {
+                // A hull's half-space (isc_tape::Op::Half): n . p - d.
+                v = dot(oct(vec2<f32>(bitcast<f32>(op.y), bitcast<f32>(op.z))), p) - bitcast<f32>(op.w);
             }
             default: {
                 // A partial revolve's choice: the wedge's side in w.

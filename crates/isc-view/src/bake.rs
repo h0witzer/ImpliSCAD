@@ -223,6 +223,10 @@ fn pack(tape: &Tape) -> Result<(Vec<ShapeG>, Vec<[f32; 4]>), String> {
                     g.k[0] = 2;
                     g.a = [f(*h), f(*r1), f(*r2), 0.0];
                 }
+                Kind::RoundCone { h, r1, r2 } => {
+                    g.k[0] = 11;
+                    g.a = [f(*h), f(*r1), f(*r2), 0.0];
+                }
                 Kind::Polyhedron(mesh) => {
                     g.k[0] = 3;
                     let rows: Vec<[f32; 4]> = mesh.tris.iter().flat_map(|t| t.iter().map(|&i| mesh.points[i as usize]).map(|p| [f(p.x), f(p.y), f(p.z), 0.0])).collect();
@@ -244,9 +248,12 @@ fn pack(tape: &Tape) -> Result<(Vec<ShapeG>, Vec<[f32; 4]>), String> {
                     g.l0 = [f(sp.r), f(sp.wire), f(sp.p), f(sp.whole)];
                     g.l1 = [f(sp.rem), 0.0, 0.0, 0.0];
                 }
-                // Hulls are read on the CPU only (`on_gpu`): the search over directions
+                // A hull's search over directions is read on the CPU only (`on_gpu`): it
                 // spills on an integrated GPU (2.4 ms a point measured, long enough per batch
-                // to reset the display driver). No GPU tape reads this entry.
+                // to reset the display driver). No GPU tape reads this entry; a brick where
+                // the hull is proven to read as one of its aspects reads that instead
+                // (`isc_tape::Tape::hull_aspects`: a half-space, `Op::Half`, or a shape
+                // packed here).
                 Kind::Hull(_) => g.k[0] = CPU_ONLY,
                 Kind::Plane { shape, .. } if matches!(**shape, Shape2::Hull(_)) => g.k[0] = CPU_ONLY,
                 Kind::Helix(h) => {
@@ -293,7 +300,7 @@ pub fn pack_tape(ops: &[Op]) -> Option<Vec<[u32; 4]>> {
             Op::Min(a, b) | Op::Max(a, b) | Op::Extrude(a, b) => [Some(a), Some(b), None],
             Op::Sector(a, b, w) => [Some(a), Some(b), Some(w)],
             Op::Neg(a) => [Some(a), None, None],
-            Op::Const(_) | Op::Shape(_) => [None, None, None],
+            Op::Const(_) | Op::Shape(_) | Op::Half(_) => [None, None, None],
         }
     };
     let mut last = vec![usize::MAX; ops.len()];
@@ -335,6 +342,8 @@ pub fn pack_tape(ops: &[Op]) -> Option<Vec<[u32; 4]>> {
             Op::Extrude(..) => [5 | (dst << 8), ra, rb, 0],
             // The wedge's side's register in the constant's word.
             Op::Sector(..) => [6 | (dst << 8), ra, rb, rw],
+            // The normal's octahedral coordinates and the offset.
+            Op::Half(h) => [7 | (dst << 8), h[0].to_bits(), h[1].to_bits(), h[2].to_bits()],
         });
     }
     Some(out)

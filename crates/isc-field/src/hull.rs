@@ -36,6 +36,16 @@
 //! of directions (a sphere's center, a cylinder's axis), g is nearly flat and not every
 //! patch can be split to the tolerance: after `BUDGET` splits the bracket so far is used,
 //! still a bound on the right side.
+//!
+//! **Aspects.** Over a small ball of points the field is often a simpler one: one piece's
+//! own field (on a sphere's cap of a rounded box), the hull of two pieces (a rounded box's
+//! edge: two spheres' round cone), or one supporting half-space's (on a face). Each is
+//! proven by the same kind of search, with p ranging over the ball: a set of pieces holds
+//! when, over every direction any point of the ball could take as their own hull's best,
+//! they reach as far as the rest (`Convex::holds_parts`); a half-space holds when no
+//! direction lets any point of the ball read above it by more than the tolerance
+//! (`Convex::holds_half`). A reader of many nearby points (the viewer's bricks) reads the
+//! simpler field instead, on the GPU.
 
 use std::sync::Arc;
 
@@ -994,8 +1004,9 @@ impl Convex {
             }
             roots[..nr].sort_by(|x, y| y.0.total_cmp(&x.0));
             let mut upper = f64::NEG_INFINITY;
+            let mut splits = 0;
             for &(_, k) in &roots[..nr] {
-                upper = upper.max(self.visit(c, k, p, &mut floor, tol, band));
+                upper = upper.max(self.visit(c, k, p, &mut floor, tol, band, &mut splits));
             }
             c.best = floor.1;
             let upper = upper.max(floor.0);
@@ -1010,8 +1021,12 @@ impl Convex {
     }
 
     /// A ceiling at p over node k's directions, refining the node where its carried ceiling
-    /// is not settled: above the floor by more than `tol`, and not beyond `band`.
-    fn visit(&self, c: &mut Carried, k: u32, p: V3, floor: &mut (f64, V3), tol: f64, band: f64) -> f64 {
+    /// is not settled: above the floor by more than `tol`, and not beyond `band`. After
+    /// `BUDGET` splits in one read no node is split again, as in `bracket_with`: where the
+    /// field peaks on a kink, rounding can hold every ceiling along the ridge above a
+    /// tolerance near `TOL`, and the ridge would be split without end.
+    #[allow(clippy::too_many_arguments)]
+    fn visit(&self, c: &mut Carried, k: u32, p: V3, floor: &mut (f64, V3), tol: f64, band: f64, splits: &mut usize) -> f64 {
         probe(4);
         let node = c.nodes[k as usize];
         let settled = |b: f64, floor: f64| b <= floor + tol || floor > band || b < -band;
@@ -1034,10 +1049,11 @@ impl Convex {
                     return top;
                 }
             }
-            // Too small to split further: its ceiling stands.
-            if patch.u1 - patch.u0 <= 1e-12 * (1.0 + patch.u0.abs()) {
+            // Too small to split further, or the read's splits are spent: its ceiling stands.
+            if patch.u1 - patch.u0 <= 1e-12 * (1.0 + patch.u0.abs()) || *splits >= BUDGET {
                 return ceiling;
             }
+            *splits += 1;
             probe(3);
             let base = c.nodes.len() as u32;
             let kids = self.children(&patch);
@@ -1049,6 +1065,22 @@ impl Convex {
             c.nodes[k as usize].n = kids.len() as u8;
         }
         let inner = c.nodes[k as usize];
+        // Leaves not yet bounded at p are bounded first, all of them: the floor rises
+        // before any is descended into, and they are visited in the order of their ceilings
+        // at p, not their carried ones (a fresh leaf's is infinite, which says nothing about
+        // where the peak is; descending one at random can split a long way down a ridge
+        // below the peak before the floor rises to set it aside).
+        for &j in &inner.kids[..inner.n as usize] {
+            let kid = c.nodes[j as usize];
+            if kid.n == 0 && kid.at != Some(p) && !settled(carried(&kid, p), floor.0) {
+                let (f, d, top) = self.bound(&c.patches[j as usize], p, floor.0, tol);
+                if f > floor.0 {
+                    *floor = (f, d);
+                }
+                c.nodes[j as usize].at = Some(p);
+                c.nodes[j as usize].ceiling = top;
+            }
+        }
         let mut order = [(f64::NEG_INFINITY, 0u32); 4];
         for (o, &j) in order.iter_mut().zip(&inner.kids[..inner.n as usize]) {
             *o = (carried(&c.nodes[j as usize], p), j);
@@ -1056,7 +1088,7 @@ impl Convex {
         order[..inner.n as usize].sort_by(|x, y| y.0.total_cmp(&x.0));
         let mut r = f64::NEG_INFINITY;
         for &(_, j) in &order[..inner.n as usize] {
-            r = r.max(self.visit(c, j, p, floor, tol, band));
+            r = r.max(self.visit(c, j, p, floor, tol, band, splits));
         }
         c.nodes[k as usize].at = Some(p);
         c.nodes[k as usize].ceiling = r;
@@ -1096,6 +1128,228 @@ impl Convex {
     /// a normal of the nearest face.
     pub fn normal(&self, p: V3) -> V3 {
         self.bracket(p).2
+    }
+
+    /// Where the field at p peaks over directions, read to `tol`: the normal of the nearest
+    /// face outside, of the nearest supporting plane inside.
+    pub fn lead(&self, p: V3, tol: f64) -> V3 {
+        self.bracket_with(p, tol.max(self.tol()), f64::INFINITY).2
+    }
+
+    /// The pieces by their reach along n, farthest first.
+    pub fn ranked(&self, n: V3) -> Vec<(usize, f64)> {
+        let mut out: Vec<(usize, f64)> = self.parts.iter().enumerate().map(|(j, part)| (j, part.support(n).dot(n))).collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        out
+    }
+
+    /// How far the support points along directions within `eta` of n lie from the one along
+    /// n: about a face's width where n is a face's normal, about eta times the radius of
+    /// curvature where the boundary is smooth.
+    pub fn spread(&self, n: V3, eta: f64) -> f64 {
+        let (t1, t2) = across(n);
+        let x0 = self.support(n);
+        (0..8)
+            .map(|k| {
+                let (s, c) = (k as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
+                (self.support((n + (t1 * c + t2 * s) * eta).unit()) - x0).len()
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Whether, at every point within `rho` of m, the set's field is the field of the hull of
+    /// the pieces in `set` alone, to `tol` (never above it: that hull is inside this one).
+    /// `r` is a direction to compare against, best where the field peaks at m (`lead`).
+    ///
+    /// The proof, over squares of directions: a square is set aside when no point of the
+    /// ball can read the smaller hull's field higher along it than along r (`excess`); every
+    /// other square must be one where the pieces in `set` reach as far as the rest, to
+    /// `tol`. Then at each point the smaller hull's field peaks where its support is the
+    /// whole hull's, so the two fields agree there and nowhere is the smaller one higher.
+    pub fn holds_parts(&self, set: &[usize], m: V3, rho: f64, r: V3, tol: f64) -> bool {
+        if self.planar || set.is_empty() {
+            return false;
+        }
+        let support = |d: V3, mine: bool| -> Option<V3> {
+            let mut best: Option<(f64, V3)> = None;
+            for (j, part) in self.parts.iter().enumerate() {
+                if set.contains(&j) != mine {
+                    continue;
+                }
+                let x = part.support(d);
+                let v = x.dot(d);
+                if best.is_none_or(|b| v > b.0) {
+                    best = Some((v, x));
+                }
+            }
+            best.map(|b| b.1)
+        };
+        let Some(sr) = support(r, true) else { return false };
+        let others = (0..self.parts.len()).any(|j| !set.contains(&j));
+        let gr = r.dot(m - sr);
+        // Set aside only what reads below r's field by more than rounding.
+        let floor = gr - 1e-12 * self.scale;
+        let mut stack: Vec<Square> = Square::faces().collect();
+        let mut splits = 0;
+        while let Some(sq) = stack.pop() {
+            let dirs = sq.dirs();
+            let theta = dirs[1..].iter().map(|&k| angle(dirs[0], k)).fold(0.0, f64::max);
+            let Some(s) = dirs.iter().map(|&d| support(d, true)).collect::<Option<Vec<V3>>>() else { return false };
+            let a = [m - s[0], m - s[1], m - s[2], m - s[3], m - s[4]];
+            if excess(&sq, &dirs, theta, &a, r, rho, floor) < floor {
+                continue;
+            }
+            if !others {
+                continue;
+            }
+            let Some(o) = dirs.iter().map(|&d| support(d, false)).collect::<Option<Vec<V3>>>() else { return false };
+            // Held: one of the set's support points, read along each corner's direction,
+            // reaches as far as the rest of the hull there. The support function is convex
+            // along the face's plane, so inside the square it is at most its corners' values
+            // weighted as the point is; a point's own reach is linear there.
+            let held = (0..5).any(|j| (0..4).all(|i| {
+                let w = sq.raw(i);
+                w.dot(s[j]) >= w.dot(o[i + 1]) - tol
+            }));
+            if held {
+                continue;
+            }
+            // Given up: a direction here where the rest reaches past the set by more than
+            // tol, and along which some point of the ball may read the smaller hull's field
+            // at least as high as along r.
+            if (0..5).any(|i| dirs[i].dot(o[i]) > dirs[i].dot(s[i]) + tol && dirs[i].dot(a[i]) + rho * (dirs[i] - r).len() >= gr) {
+                return false;
+            }
+            splits += 1;
+            if sq.level >= ASPECT_LEVEL || splits > ASPECT_SPLITS {
+                return false;
+            }
+            stack.extend(sq.kids());
+        }
+        true
+    }
+
+    /// Whether, at every point within `rho` of m, the set's field is the field of its
+    /// supporting half-space facing n0 (n0 . p - reach(n0)) to `tol`: never above it, as the
+    /// set's field is the max over all such. Over squares of directions: a square is done
+    /// when no point of the ball can read the field along it above the half-space's by more
+    /// than `tol` (`excess`), and the search stops as soon as one direction does (then no
+    /// half-space along n0 serves: a face is curved there, or the ball reaches past its
+    /// edge).
+    pub fn holds_half(&self, n0: V3, m: V3, rho: f64, tol: f64) -> bool {
+        if self.planar {
+            return false;
+        }
+        let top = n0.dot(m) - self.reach(n0) + tol;
+        let mut stack: Vec<Square> = Square::faces().collect();
+        let mut splits = 0;
+        while let Some(sq) = stack.pop() {
+            let dirs = sq.dirs();
+            let theta = dirs[1..].iter().map(|&k| angle(dirs[0], k)).fold(0.0, f64::max);
+            let x = dirs.map(|d| self.support(d));
+            let a = [m - x[0], m - x[1], m - x[2], m - x[3], m - x[4]];
+            // Exact at each direction: the most over the ball of g(n, p) - g(n0, p) is
+            // g(n, m) - g(n0, m) + rho |n - n0|.
+            if (0..5).any(|i| dirs[i].dot(a[i]) + rho * (dirs[i] - n0).len() > top) {
+                return false;
+            }
+            if excess(&sq, &dirs, theta, &a, n0, rho, top) <= top {
+                continue;
+            }
+            splits += 1;
+            if sq.level >= ASPECT_LEVEL || splits > ASPECT_SPLITS {
+                return false;
+            }
+            stack.extend(sq.kids());
+        }
+        true
+    }
+}
+
+/// Squares of directions a certificate (`Convex::holds_parts`, `Convex::holds_half`) may
+/// split, and the levels it may split them to, before it gives up.
+const ASPECT_SPLITS: usize = 4000;
+const ASPECT_LEVEL: u8 = 24;
+
+/// Two unit directions across n.
+fn across(n: V3) -> (V3, V3) {
+    let a = if n.x.abs() < 0.9 { V3::new(1.0, 0.0, 0.0) } else { V3::new(0.0, 1.0, 0.0) };
+    let t1 = (a - n * n.dot(a)).unit();
+    (t1, n.cross(t1))
+}
+
+/// A square of directions on a face of the cube, as a certificate splits them.
+#[derive(Clone, Copy, Debug)]
+struct Square {
+    face: u8,
+    level: u8,
+    u0: f64,
+    u1: f64,
+    v0: f64,
+    v1: f64,
+}
+
+impl Square {
+    fn faces() -> impl Iterator<Item = Square> {
+        (0..6u8).map(|face| Square { face, level: 0, u0: -1.0, u1: 1.0, v0: -1.0, v1: 1.0 })
+    }
+
+    /// The corners' (u, v) in `Patch` order: u0 v0, u1 v0, u1 v1, u0 v1.
+    fn corners(&self) -> [(f64, f64); 4] {
+        [(self.u0, self.v0), (self.u1, self.v0), (self.u1, self.v1), (self.u0, self.v1)]
+    }
+
+    /// The center's direction, then the corners'.
+    fn dirs(&self) -> [V3; 5] {
+        let c = self.corners();
+        [face_dir(self.face, 0.5 * (self.u0 + self.u1), 0.5 * (self.v0 + self.v1)), face_dir(self.face, c[0].0, c[0].1), face_dir(self.face, c[1].0, c[1].1), face_dir(self.face, c[2].0, c[2].1), face_dir(self.face, c[3].0, c[3].1)]
+    }
+
+    /// Corner i's direction as the point axis + u e1 + v e2 of the face's plane.
+    fn raw(&self, i: usize) -> V3 {
+        let [a, e1, e2] = FACES[self.face as usize];
+        let (u, v) = self.corners()[i];
+        a + e1 * u + e2 * v
+    }
+
+    fn kids(&self) -> [Square; 4] {
+        let (um, vm) = (0.5 * (self.u0 + self.u1), 0.5 * (self.v0 + self.v1));
+        let at = |u0, u1, v0, v1| Square { face: self.face, level: self.level + 1, u0, u1, v0, v1 };
+        [at(self.u0, um, self.v0, vm), at(um, self.u1, self.v0, vm), at(um, self.u1, vm, self.v1), at(self.u0, um, vm, self.v1)]
+    }
+}
+
+/// A ceiling on the most, over the square's directions n, of min_j n . a_j + rho |n - r| (r
+/// a unit direction). For any s > 0, s |n - r| <= (|n - r|^2 + s^2) / 2 and
+/// |n - r|^2 = 2 - 2 n . r, so rho |n - r| <= rho (1 - n . r) / s + rho s / 2, which is
+/// affine in n: each field shifts by -(rho / s) r, the rest is a constant, and `ceiling`
+/// takes it from there. s is the square's distance from r (its chord where r is in it),
+/// where the bound touches.
+fn excess(sq: &Square, dirs: &[V3; 5], theta: f64, a: &[V3; 5], r: V3, rho: f64, enough: f64) -> f64 {
+    let chord = 2.0 * (0.5 * theta).sin();
+    let s = (dirs[0] - r).len().max(chord).max(1e-300);
+    let k = rho / s;
+    let c = k + 0.5 * rho * s;
+    let shifted = a.map(|x| x - r * k);
+    let (f, n) = fields(&shifted, dirs[0], theta);
+    ceiling(sq.face, (sq.u0, sq.u1, sq.v0, sq.v1), &f[..n], enough - c) + c
+}
+
+/// The hull of two balls, of radius r1 about the origin and r2 about (0, 0, h), at q: its
+/// signed distance, exact inside and out (the cone tangent to both where q's nearest point
+/// is on it, else the ball nearer along the axis). The balls must not hold one another:
+/// |r1 - r2| < h.
+pub fn round_cone(q: V3, r1: f64, r2: f64, h: f64) -> f64 {
+    let b = (r1 - r2) / h;
+    let a = (1.0 - b * b).sqrt();
+    let rho = q.x.hypot(q.y);
+    let k = a * q.z - b * rho;
+    if k < 0.0 {
+        rho.hypot(q.z) - r1
+    } else if k > a * h {
+        rho.hypot(q.z - h) - r2
+    } else {
+        a * rho + b * q.z - r1
     }
 }
 

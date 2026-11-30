@@ -336,6 +336,112 @@ fn inside_at_exact_zeros() {
     assert!(u.inside(V3::new(1.0, 0.2, 0.3)));
 }
 
+/// A piece's own field (a sphere, box or cylinder under a similarity), for `aspects_hold`.
+fn own(part: &Part, q: V3) -> Option<f64> {
+    if !part.map.is_similarity() {
+        return None;
+    }
+    let local = part.map.inverse()?.apply(q);
+    let v = match &part.kind {
+        PartKind::Sphere { r } => Solid::Sphere { r: *r }.sd(local),
+        PartKind::Cuboid { half } => Solid::Cuboid { half: *half }.sd(local),
+        PartKind::Frustum { h, r1, r2 } => Solid::Frustum { h: *h, r1: *r1, r2: *r2 }.sd(local),
+        _ => return None,
+    };
+    Some(v * part.map.norm())
+}
+
+/// The hull of two sphere pieces, as a round cone, at q.
+fn pair(c: &Convex, i: usize, j: usize, q: V3) -> Option<f64> {
+    let ball = |k: usize| match c.parts[k].kind {
+        PartKind::Sphere { r } if c.parts[k].map.is_similarity() => Some((c.parts[k].map.t, r * c.parts[k].map.norm())),
+        _ => None,
+    };
+    let ((a, ra), (b, rb)) = (ball(i)?, ball(j)?);
+    let h = (b - a).len();
+    if (ra - rb).abs() >= h {
+        return None;
+    }
+    let z = (b - a) * (1.0 / h);
+    let (x, y) = across(z);
+    let d = q - a;
+    Some(round_cone(V3::new(d.dot(x), d.dot(y), d.dot(z)), ra, rb, h))
+}
+
+/// Balls near hulls' surfaces: where one is certified to read as a half-space, a piece's own
+/// field or the round cone of two spheres (`Convex::holds_half`, `Convex::holds_parts`),
+/// that field is the hull's to the tolerance at points all through the ball, read by the
+/// full search. Enough balls are certified that the bake has something to gain.
+#[test]
+fn aspects_hold() {
+    let corners = |r: &str, xs: [f64; 2], ys: [f64; 2], zs: &[f64]| {
+        let mut out = String::new();
+        for &x in &xs {
+            for &y in &ys {
+                for &z in zs {
+                    out += &format!("{} {r};", at(x, y, z));
+                }
+            }
+        }
+        out
+    };
+    let hulls = [
+        ("rounded box", format!("hull() {{ {} }}", corners("sphere(r = 3)", [-12.0, 12.0], [-8.0, 8.0], &[-4.0, 4.0])), 0.6),
+        ("rounded plate", format!("hull() {{ {} }}", corners("cylinder(h = 4, r1 = 4, r2 = 4, center = false)", [-10.0, 10.0], [-6.0, 6.0], &[0.0])), 0.6),
+        ("cube and sphere", format!("hull() {{ cube(size = 8, center = true); {} sphere(r = 3); }}", at(9.0, 2.0, 1.0)), 0.5),
+        ("round cone", format!("hull() {{ {} sphere(r = 3); {} sphere(r = 1.5); }}", at(-6.0, 0.0, 0.0), at(6.0, 1.0, 0.0)), 0.4),
+    ];
+    std::thread::scope(|scope| {
+        for (k, (label, src, rho)) in hulls.iter().enumerate() {
+            scope.spawn(move || {
+                let s = read(src);
+                let c = hull_of(&s);
+                let tol = 1e-3 * rho;
+                let mut r = rng(17 + k as u64);
+                let b = c.bounds.grow(*rho);
+                let (mut tried, mut counts, mut worst) = (0, [0; 3], 0.0f64);
+                while tried < 150 {
+                    let m = b.min + V3::new(b.size().x * r(), b.size().y * r(), b.size().z * r());
+                    if c.sd(m).abs() > *rho {
+                        continue;
+                    }
+                    tried += 1;
+                    let n = c.lead(m, 1e-6 * tol);
+                    let ranked = c.ranked(n);
+                    let (j1, j2) = (ranked[0].0, ranked.get(1).map_or(usize::MAX, |x| x.0));
+                    let f: Box<dyn Fn(V3) -> f64> = if c.spread(n, 1e-6) > *rho && c.holds_half(n, m, *rho, tol) {
+                        counts[0] += 1;
+                        let h0 = c.reach(n);
+                        Box::new(move |p| n.dot(p) - h0)
+                    } else if own(&c.parts[j1], m).is_some() && c.holds_parts(&[j1], m, *rho, n, tol) {
+                        counts[1] += 1;
+                        Box::new(move |p| own(&c.parts[j1], p).unwrap())
+                    } else if j2 != usize::MAX && pair(c, j1, j2, m).is_some() && c.holds_parts(&[j1, j2], m, *rho, n, tol) {
+                        counts[2] += 1;
+                        Box::new(move |p| pair(c, j1, j2, p).unwrap())
+                    } else {
+                        continue;
+                    };
+                    for _ in 0..40 {
+                        let d = loop {
+                            let d = V3::new(2.0 * r() - 1.0, 2.0 * r() - 1.0, 2.0 * r() - 1.0);
+                            if d.len() <= 1.0 {
+                                break d;
+                            }
+                        };
+                        let p = m + d * *rho;
+                        let (want, got) = (c.sd(p), f(p));
+                        worst = worst.max((got - want).abs());
+                        assert!((got - want).abs() <= tol + 1e-11 * c.scale, "{label}: at {p:?} (ball {m:?}, {rho}) the aspect reads {got}, the hull {want}");
+                    }
+                }
+                eprintln!("{label}: of {tried} balls, {} half-spaces, {} pieces, {} pairs; worst {worst:e} (tol {tol:e})", counts[0], counts[1], counts[2]);
+                assert!(counts.iter().sum::<usize>() * 3 > tried, "{label}: too few certified");
+            });
+        }
+    });
+}
+
 #[test]
 #[ignore]
 fn timing() {
